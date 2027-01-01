@@ -1,0 +1,93 @@
+namespace bloodlauncher
+
+test "maven coordinates become paths" {
+    assert maven_path("org.lwjgl:lwjgl:3.3.3") == "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar"
+    assert maven_path("org.lwjgl:lwjgl:3.3.3:natives-windows") == "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-windows.jar"
+    assert maven_path("a.b:c:1.0@zip") == "a/b/c/1.0/c-1.0.zip"
+}
+
+test "paths from archives cannot escape" {
+    assert safe_rel("mods/a.jar")
+    assert !safe_rel("../a")
+    assert !safe_rel("mods/../../a")
+    assert !safe_rel("/etc/a")
+    assert !safe_rel("C:/a")
+    assert !safe_rel("a\\b")
+}
+
+test "neoforge version prefixes" {
+    assert neoforge_prefix("1.21.1") == "21.1."
+    assert neoforge_prefix("1.21") == "21.0."
+    assert neoforge_prefix("26.3") == "26.3.0."
+    assert neoforge_prefix("26.4.1") == "26.4.1."
+}
+
+test "offline uuid matches Minecraft" {
+    assert offline_uuid("Notch") == "b50ad385829d3141a2167e7d7539ba7f"
+}
+
+test "rules pick windows libraries" {
+    let win = try { parse_json("{\"rules\":[{\"action\":\"allow\",\"os\":{\"name\":\"windows\"}}]}")? } catch { Oops { .. } => std.json.Value.Null }
+    let mac = try { parse_json("{\"rules\":[{\"action\":\"allow\"},{\"action\":\"disallow\",\"os\":{\"name\":\"windows\"}}]}")? } catch { Oops { .. } => std.json.Value.Null }
+    assert rules_allow(win)
+    assert !rules_allow(mac)
+}
+
+test "urls are encoded" {
+    assert url_encode("a b&c") == "a%20b%26c"
+    assert slug("Mein Pack!") == "Mein_Pack_"
+}
+
+test "durations" {
+    assert fmt_duration(4980) == "1h 23min"
+    assert fmt_duration(59) == "0min"
+}
+
+test "server list survives a round trip" {
+    provide { std.sys.MemFs } {
+        add_server("game/servers.dat", "One", "a.example.org")?
+        add_server("game/servers.dat", "Two", "b.example.org:25566")?
+        let list = read_servers("game/servers.dat")?
+        assert list.len() == 2
+        assert list[0].name == "One"
+        assert list[1].ip == "b.example.org:25566"
+        remove_server("game/servers.dat", 0)?
+        let rest = read_servers("game/servers.dat")?
+        assert rest.len() == 1
+        assert rest[0].name == "Two"
+    }
+}
+
+test "the embedded Prism images decode" {
+    let assets = asset_bytes()
+    let (w, h, pixels) = asset_pixels(assets.view_of(), "new@24")
+    assert w == 24i32 && h == 24i32
+    assert pixels.len() == 576
+    let (cw, ch, _) = asset_pixels(assets.view_of(), "kitteh")
+    assert cw == 399i32 && ch == 512i32
+    for name in instance_icons() {
+        let (iw, _, _) = asset_pixels(assets.view_of(), "i_$name@48~")
+        assert iw == 48i32
+    }
+}
+
+test "text is shortened and wrapped like Qt does" {
+    let m = Metrics {}
+    assert m.width("abc", F_TEXT) == 21
+    assert m.fit("abcdefghij", 35, F_TEXT) == "abcd…"
+    assert m.wrap("one two three", 50, F_TEXT, 2).len() == 2
+}
+
+test "Mojang's XML log becomes readable lines" {
+    let xml = "<log4j:Event logger=\"a\" timestamp=\"1\" level=\"INFO\" thread=\"Render thread\">\n  <log4j:Message><![CDATA[Setting user: Demo]]></log4j:Message>\n</log4j:Event>\nplain line"
+    let lines = plain_log(xml)
+    assert lines.len() == 2
+    assert lines[0] == "[Render thread/INFO]: Setting user: Demo"
+    assert lines[1] == "plain line"
+}
+
+test "the session token is hidden in the log" {
+    let line = censor("[Client thread/INFO]: (Session ID is token:secret:abc)")
+    assert line == "[Client thread/INFO]: (Session ID is <hidden>)"
+    assert censor("plain") == "plain"
+}

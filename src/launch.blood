@@ -1,0 +1,267 @@
+namespace bloodlauncher
+
+// Alles herunterladen, Kommandozeile bauen, Spiel starten.
+
+pub struct Prepared {
+    pub program: str
+    pub args: Vec<str>
+    pub dir: str
+}
+
+fn assets(root: str, info: VersionInfo, game: str, status: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let index_path = "$root/assets/indexes/${info.asset_id}.json"
+    let one: Vec<Fetch> = []
+    one.push(Fetch { url: info.asset_url.clone(), path: index_path.clone(), sha1: info.asset_sha1.clone(), size: 0 })
+    fetch_all(root, one, "Downloading asset index", status)?
+    let index = parse_json(read_text(index_path)?)?
+    let items: Vec<Fetch> = []
+    let names: Vec<str> = []
+    let hashes: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if index.get_view("objects") is .Some(objects) {
+        match objects {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let hash = jstr(values[i], "hash")
+                    if hash.len() != 40 { continue }
+                    let two = hash[0..2].clone()
+                    names.push(keys[i].clone())
+                    hashes.push(hash.clone())
+                    if seen.insert(hash.clone()) {
+                        items.push(Fetch { url: "https://resources.download.minecraft.net/$two/$hash", path: "$root/assets/objects/$two/$hash", sha1: hash.clone(), size: jnum(values[i], "size") })
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fetch_all(root, items, "Downloading assets", status)?
+
+    // Sehr alte Versionen erwarten die Dateien unter ihren echten Namen.
+    let to_resources = jbool(index, "map_to_resources")
+    if to_resources || jbool(index, "virtual") {
+        let target = if to_resources { "$game/resources" } else { "$root/assets/virtual/${info.asset_id}" }
+        for i in 0..names.len() {
+            if !safe_rel(names[i]) { continue }
+            let dest = "$target/${names[i]}"
+            if !exists(dest) {
+                let data = read_bytes("$root/assets/objects/${hashes[i][0..2]}/${hashes[i]}")?
+                write_bytes(dest, move data)?
+            }
+        }
+        return target
+    }
+    "$root/assets"
+}
+
+fn extract_natives(jar: str, dir: str) needs { std.sys.Fs } fails { Oops } {
+    let data = read_bytes(jar)?
+    let opts = zip.Options.default()
+    try {
+        let archive = zip.Archive.from_bytes_with(data.view_of(), opts)?
+        let entries = archive.entries()
+        for i in 0..entries.len() {
+            let name = entries[i].path.clone()
+            if name.ends_with(".dll") && safe_rel(name) {
+                let bytes = archive.bytes_at(i, opts)?
+                if !exists("$dir/$name") { write_bytes("$dir/$name", move bytes)? }
+            }
+        }
+    } catch {
+        Oops { msg } => fail Oops { msg: msg.clone() },
+        _ => fail Oops { msg: "Cannot extract natives: $jar" },
+    }
+}
+
+fn split_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in text.split(" ") {
+        if !w.trim().is_empty() { out.push(w.trim().clone()) }
+    }
+    out
+}
+
+fn fill(arg: str, vars: Map<str, str>) -> str {
+    if !arg.contains("$${") { return arg.clone() }
+    let out = arg.clone()
+    vars.for_each { k, v => out = out.replace("$${$k}", v) }
+    out
+}
+
+/// Lädt alles Nötige und liefert den fertigen Java-Aufruf.
+pub fn prepare(root: str, mut inst: Instance, account: Account, settings: Settings, status: str) -> Prepared needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let game = game_dir(root, inst.id)
+    make_dirs(game)?
+    progress(status, "running", "Reading version data", 0, 0)
+    let vanilla = resolve_version(root, inst.mc)?
+    // Ohne Konto, dem das Spiel gehört, gibt es nur Mojangs Demo. Versionen vor 1.6
+    // beachten "--demo" nicht sicher und würden als Vollversion starten.
+    let demo = !(account.kind == "msa") && !owns_game(load_accounts(root))
+    if demo && vanilla.main_class != "net.minecraft.client.main.Main" {
+        fail Oops { msg: "${inst.mc} has no demo mode. Sign in with a Microsoft account that owns Minecraft." }
+    }
+    let jar_items: Vec<Fetch> = []
+    jar_items.push(Fetch { url: vanilla.client_url.clone(), path: "$root/versions/${inst.mc}/${inst.mc}.jar", sha1: vanilla.client_sha1.clone(), size: vanilla.client_size })
+    fetch_all(root, jar_items, "Downloading Minecraft ${inst.mc}", status)?
+
+    let id = ensure_profile(root, mut inst, status)?
+    let info = resolve_version(root, id)?
+
+    let libs: Vec<Fetch> = []
+    for l in info.libs {
+        if !safe_rel(l.path) { continue }
+        libs.push(Fetch { url: l.url.clone(), path: "$root/libraries/${l.path}", sha1: l.sha1.clone(), size: l.size })
+    }
+    fetch_all(root, libs, "Downloading libraries", status)?
+
+    // Wie der offizielle Launcher: das Client-Jar heißt wie das Profil (NeoForge braucht das).
+    let client = "$root/versions/$id/$id.jar"
+    if !exists(client) {
+        let data = read_bytes("$root/versions/${inst.mc}/${inst.mc}.jar")?
+        write_bytes(client, move data)?
+    }
+
+    let natives = "$root/natives/$id"
+    make_dirs(natives)?
+    let classpath = ""
+    for l in info.libs {
+        if l.native {
+            extract_natives("$root/libraries/${l.path}", natives)?
+        } else {
+            classpath.push("$root/libraries/${l.path};")
+        }
+    }
+    classpath.push(client)
+
+    let assets_dir = assets(root, info, game, status)?
+
+    let java = inst.java_path.clone()
+    if java.is_empty() { java = settings.java_path.clone() }
+    if java.is_empty() { java = ensure_java(root, info.java_component, status)? }
+
+    let token = if account.access_token.is_empty() { "0" } else { account.access_token.clone() }
+    let vars: Map<str, str> = Map.new()
+    vars.insert("auth_player_name", account.name.clone())
+    vars.insert("version_name", id.clone())
+    vars.insert("game_directory", game.clone())
+    vars.insert("assets_root", "$root/assets")
+    vars.insert("game_assets", assets_dir.clone())
+    vars.insert("assets_index_name", info.asset_id.clone())
+    vars.insert("auth_uuid", account.uuid.clone())
+    vars.insert("auth_access_token", token.clone())
+    vars.insert("auth_session", "token:$token")
+    vars.insert("clientid", "")
+    vars.insert("auth_xuid", "")
+    vars.insert("user_type", if account.kind == "msa" { "msa" } else { "legacy" })
+    vars.insert("version_type", info.kind.clone())
+    vars.insert("user_properties", "{}")
+    vars.insert("resolution_width", "${settings.width}")
+    vars.insert("resolution_height", "${settings.height}")
+    vars.insert("natives_directory", natives.clone())
+    vars.insert("launcher_name", "BloodLauncher")
+    vars.insert("launcher_version", VERSION.clone())
+    vars.insert("classpath", classpath.clone())
+    vars.insert("classpath_separator", ";")
+    vars.insert("library_directory", "$root/libraries")
+
+    let args: Vec<str> = []
+    let mem = if inst.max_mem > 0 { inst.max_mem } else { settings.max_mem }
+    args.push("-Xms${std.num.min(settings.min_mem, mem)}M")
+    args.push("-Xmx${mem}M")
+    let extra = if inst.jvm_args.is_empty() { settings.jvm_args.clone() } else { inst.jvm_args.clone() }
+    for a in split_words(extra) { args.push(a.clone()) }
+    if info.jvm_args.is_empty() {
+        args.push("-Djava.library.path=$natives")
+        args.push("-cp")
+        args.push(classpath.clone())
+    } else {
+        for a in info.jvm_args { args.push(fill(a, vars)) }
+    }
+    // Wie der offizielle Launcher: Mojangs Log-Einstellung mitgeben.
+    if !info.log_id.is_empty() && safe_rel(info.log_id) {
+        let config = "$root/assets/log_configs/${info.log_id}"
+        let one: Vec<Fetch> = []
+        one.push(Fetch { url: info.log_url.clone(), path: config.clone(), sha1: info.log_sha1.clone(), size: 0 })
+        fetch_all(root, one, "Downloading log settings", status)?
+        // Nur mit "\": "C:/..." hält Log4j für eine URL und lädt die Einstellung dann nicht.
+        args.push(info.log_arg.replace("$${path}", config.replace("/", "\\")))
+    }
+    args.push(info.main_class.clone())
+    for a in info.game_args { args.push(fill(a, vars)) }
+    if !args.contains("--width") {
+        args.push("--width")
+        args.push("${settings.width}")
+        args.push("--height")
+        args.push("${settings.height}")
+    }
+    if demo { args.push("--demo") }
+    if !inst.server.trim().is_empty() {
+        let server = inst.server.trim().clone()
+        if info.quick_play {
+            args.push("--quickPlayMultiplayer")
+            args.push(move server)
+        } else {
+            let hp = server.split(":")
+            args.push("--server")
+            args.push(hp[0].clone())
+            if hp.len() > 1 {
+                args.push("--port")
+                args.push(hp[1].clone())
+            }
+        }
+    }
+    Prepared { program: move java, args: move args, dir: move game }
+}
+
+fn pick_account(root: str, settings: Settings) -> Account needs { std.sys.Fs } fails { Oops } {
+    let all = load_accounts(root)
+    for a in all.list {
+        if a.name == settings.selected_account { return a.clone() }
+    }
+    if !all.list.is_empty() { return all.list[0].clone() }
+    // Ohne Konto bleibt nur Mojangs Demo-Modus.
+    Account { kind: "demo", name: "Demo", uuid: offline_uuid("Demo") }
+}
+
+/// Läuft im Hintergrundprozess: vorbereiten, Spiel starten, warten, Spielzeit buchen.
+pub fn launch_instance(root: str, id: str, status: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Oops } {
+    let settings = load_settings(root)
+    let inst = load_instance(root, id)?
+    let account = pick_account(root, settings)?
+    if account.kind == "msa" && account.expires_at < now_seconds() + 300 {
+        progress(status, "running", "Refreshing Microsoft sign-in", 0, 0)
+        account = msa_refresh(root, account)?
+    }
+    let p = prepare(root, mut inst, account, settings, status)?
+    let log = "${instance_dir(root, id)}/latest-launch.log"
+    let cmd = std.sys.command(p.program)
+    for a in p.args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, p.dir)
+    cmd.stdout = .File { path: log.clone() }
+    cmd.stderr = .MergeStdout
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: cmd.stdout.clone(), stderr: cmd.stderr.clone(), own_group: false, reset_sigpipe: false, detached: false }
+    let started = now_seconds()
+    let game = try { std.sys.spawn_io(cmd, opts)? } catch {
+        std.sys.IoError { .. } => fail Oops { msg: "Cannot start Java: ${p.program}" },
+    }
+    // Die PID gehört jetzt Java: "Kill" beendet nur das Spiel, und die Spielzeit wird trotzdem gebucht.
+    playing(status, "${inst.name} is running", game.pid().to_u64())
+    let exit = try { game.wait()? } catch {
+        std.sys.IoError { .. } => fail Oops { msg: "Lost contact with Minecraft" },
+    }
+    let seconds = now_seconds() - started
+    let killed = exists("$status.kill")
+    remove_file("$status.kill")
+    let fresh = load_instance(root, id)?
+    fresh.playtime += seconds
+    fresh.last_session = seconds
+    fresh.last_played = now_stamp()
+    save_instance(root, fresh)?
+    if !killed && !exit_ok(exit) { fail Oops { msg: "Minecraft exited with an error (see Log)" } }
+}
+
+fn playing(status: str, text: str, pid: u64) needs { std.sys.Fs } {
+    if status.is_empty() { return }
+    let job = Job { state: "playing", text: text.clone(), pid }
+    try { write_file(status, std.json.encode(job))? } catch { Oops { .. } => {} }
+}

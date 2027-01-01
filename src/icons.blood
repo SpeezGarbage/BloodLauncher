@@ -1,0 +1,20 @@
+namespace bloodlauncher
+
+// Instanz-Symbole aus Prism (siehe art/prism/QUELLE.md).
+
+pub fn instance_icons() -> Vec<str> {
+    [
+        "grass", "stone", "dirt", "gold", "iron", "diamond", "planks", "brick", "tnt", "creeper",
+        "squarecreeper", "enderman", "enderpearl", "netherstar", "meat", "magitech", "chicken", "bee",
+        "fox", "skeleton", "steve", "herobrine", "gear", "flame", "fabricmc", "quiltmc", "neoforged",
+        "modrinth", "ftb_logo",
+    ]
+}
+
+/// Name aus instance.json -> vorhandenes Symbol.
+pub fn icon_key(icon: str) -> str {
+    for name in instance_icons() {
+        if name == icon { return icon.clone() }
+    }
+    if icon == "nether" { "netherstar" } else if icon == "obsidian" { "enderman" } else { "grass" }
+}

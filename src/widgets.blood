@@ -1,0 +1,285 @@
+namespace bloodlauncher
+
+// Bedienelemente im Stil von Qt "Fusion" mit den Farben aus Prisms Dark-Theme
+// (launcher/ui/themes/DarkTheme.cpp). Prisms Grün (150,219,89) ist hier Rot.
+
+pub const C_WINDOW: u32 = 0x313131
+pub const C_BASE: u32 = 0x222222
+pub const C_ALT: u32 = 0x2a2a2a
+pub const C_TEXT: u32 = 0xffffff
+pub const C_DISABLED: u32 = 0x8a8a8a
+pub const C_HIGHLIGHT: u32 = 0xdb5959
+pub const C_HIGHLIGHT_TEXT: u32 = 0x000000
+/// Fusion: Fensterfarbe, um 140 % abgedunkelt
+pub const C_OUTLINE: u32 = 0x232323
+
+pub struct Hot {
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
+    pub msg: Msg
+}
+
+pub struct MenuItem {
+    pub icon: str = ""
+    /// "-" = Trennlinie
+    pub label: str
+    pub msg: Msg
+}
+
+/// Ein Fensterinhalt: Zeichenbefehle, Klickfelder und Mauszustand.
+pub struct Screen {
+    pub metrics: Metrics
+    pub ops: Vec<Op> = []
+    pub hots: Vec<Hot> = []
+    pub w: i64 = 0
+    pub h: i64 = 0
+    pub mx: i64 = -1
+    pub my: i64 = -1
+    /// Ort des Rechtsklicks für das Kontextmenü
+    pub cx: i64 = 0
+    pub cy: i64 = 0
+    /// Inhalt des Eingabefelds, das gerade den Fokus hat
+    pub focus_value: str = ""
+    /// So weit kann die sichtbare Liste noch gescrollt werden
+    pub scroll_max: i64 = 0
+    pub clip_top: i64 = 0
+    pub clip_bottom: i64 = 100000
+}
+
+pub fn Screen.begin(mut v: Screen, background: u32) {
+    v.ops = []
+    v.hots = []
+    v.focus_value = ""
+    v.scroll_max = 0
+    v.clip_top = 0
+    v.clip_bottom = 100000
+    v.fill(0, 0, v.w + 2, v.h + 2, background)
+}
+
+/// Index des obersten Klickfelds an der Stelle, sonst die Anzahl aller Felder.
+pub fn Screen.hot_at(v: Screen, x: i64, y: i64) -> u64 {
+    let i = v.hots.len()
+    while i > 0 {
+        i -= 1
+        if x >= v.hots[i].x && x < v.hots[i].x + v.hots[i].w && y >= v.hots[i].y && y < v.hots[i].y + v.hots[i].h { return i }
+    }
+    v.hots.len()
+}
+
+pub fn Screen.click(mut v: Screen, x: i64, y: i64, w: i64, h: i64, move msg: Msg) {
+    // Nur den sichtbaren Teil anklickbar machen.
+    let top = std.num.max(y, v.clip_top)
+    let bottom = std.num.min(y + h, v.clip_bottom)
+    if bottom <= top { return }
+    v.hots.push(Hot { x, y: top, w, h: bottom - top, msg: move msg })
+}
+
+pub fn Screen.over(v: Screen, x: i64, y: i64, w: i64, h: i64) -> bool {
+    v.mx >= x && v.mx < x + w && v.my >= y && v.my < y + h && v.my >= v.clip_top && v.my < v.clip_bottom
+}
+
+pub fn Screen.fill(mut v: Screen, x: i64, y: i64, w: i64, h: i64, color: u32) {
+    v.ops.push(Op.Fill { x, y, w, h, color })
+}
+
+pub fn Screen.frame(mut v: Screen, x: i64, y: i64, w: i64, h: i64, edge: u32) {
+    v.ops.push(Op.Frame { x, y, w, h, edge })
+}
+
+pub fn Screen.styled(mut v: Screen, x: i64, y: i64, text: str, color: u32, font: u64) {
+    v.ops.push(Op.Text { x, y, text: text.clone(), color, font })
+}
+
+pub fn Screen.text(mut v: Screen, x: i64, y: i64, text: str, color: u32) {
+    v.styled(x, y, text, color, F_TEXT)
+}
+
+/// Gekürzter Text.
+pub fn Screen.label(mut v: Screen, x: i64, y: i64, width: i64, text: str, color: u32) {
+    let short = v.metrics.fit(text, width, F_TEXT)
+    v.styled(x, y, short, color, F_TEXT)
+}
+
+pub fn Screen.centered(mut v: Screen, x: i64, y: i64, width: i64, text: str, color: u32) {
+    let short = v.metrics.fit(text, width, F_TEXT)
+    let left = x + (width - v.metrics.width(short, F_TEXT)) / 2
+    v.styled(left, y, short, color, F_TEXT)
+}
+
+pub fn Screen.image(mut v: Screen, x: i64, y: i64, w: i64, h: i64, name: str) {
+    v.ops.push(Op.Image { x, y, w, h, name: name.clone() })
+}
+
+pub fn Screen.icon(mut v: Screen, x: i64, y: i64, size: i64, name: str, enabled: bool) {
+    let key = if enabled { "$name@$size" } else { "$name@$size!" }
+    v.image(x, y, size, size, key)
+}
+
+/// Fusion-Knopffläche: heller Verlauf, dunkler Rahmen, helle Innenkante.
+pub fn Screen.bevel(mut v: Screen, x: i64, y: i64, w: i64, h: i64, hover: bool, down: bool) {
+    let top: u32 = if down { 0x2c2c2cu32 } else if hover { 0x505050u32 } else { 0x474747u32 }
+    let bottom: u32 = if down { 0x323232u32 } else if hover { 0x424242u32 } else { 0x3b3b3bu32 }
+    v.ops.push(Op.Shade { x: x + 1, y: y + 1, w: w - 2, h: h - 2, top, bottom })
+    if !down { v.fill(x + 2, y + 1, w - 4, 1, if hover { 0x606060u32 } else { 0x575757u32 }) }
+    v.frame(x, y, w, h, C_OUTLINE)
+}
+
+/// Flacher Knopf der Werkzeugleisten: Rahmen erst beim Überfahren.
+pub fn Screen.tool(mut v: Screen, x: i64, y: i64, w: i64, h: i64, icon: str, size: i64, label: str, enabled: bool, move msg: Msg) {
+    if enabled && v.over(x, y, w, h) { v.bevel(x, y, w, h, true, false) }
+    let tx = if icon.is_empty() { x + 6 } else { x + 8 + size }
+    if !icon.is_empty() { v.icon(x + 4, y + (h - size) / 2, size, icon, enabled) }
+    if !label.is_empty() { v.label(tx, y + (h - 16) / 2, x + w - tx - 2, label, if enabled { C_TEXT } else { C_DISABLED }) }
+    if enabled { v.click(x, y, w, h, move msg) }
+}
+
+/// Normaler Knopf (QPushButton). `main` = Vorgabeknopf mit rotem Rahmen.
+pub fn Screen.push(mut v: Screen, x: i64, y: i64, w: i64, label: str, enabled: bool, main: bool, move msg: Msg) {
+    let h: i64 = 24
+    v.bevel(x, y, w, h, enabled && v.over(x, y, w, h), false)
+    if main { v.frame(x, y, w, h, C_HIGHLIGHT) }
+    v.centered(x + 2, y + 4, w - 4, label, if enabled { C_TEXT } else { C_DISABLED })
+    if enabled { v.click(x, y, w, h, move msg) }
+}
+
+/// Kleines gefülltes Dreieck nach unten.
+pub fn Screen.caret(mut v: Screen, x: i64, y: i64, color: u32) {
+    v.fill(x, y, 7, 1, color)
+    v.fill(x + 1, y + 1, 5, 1, color)
+    v.fill(x + 2, y + 2, 3, 1, color)
+    v.fill(x + 3, y + 3, 1, 1, color)
+}
+
+/// Kästchen ohne Beschriftung.
+pub fn Screen.box(mut v: Screen, x: i64, y: i64, on: bool) {
+    v.ops.push(Op.Round { x, y, w: 14, h: 14, fill: C_BASE, edge: 0x5a5a5au32 })
+    if on {
+        // Haken
+        for k in 0..3 { v.fill(x + 3 + k.to_i64(), y + 6 + k.to_i64(), 1, 2, C_TEXT) }
+        for k in 0..6 { v.fill(x + 5 + k.to_i64(), y + 8 - k.to_i64(), 1, 2, C_TEXT) }
+    }
+}
+
+pub fn Screen.check(mut v: Screen, x: i64, y: i64, label: str, on: bool, move msg: Msg) {
+    v.box(x, y + 1, on)
+    v.text(x + 20, y, label, C_TEXT)
+    v.click(x, y, 20 + v.metrics.width(label, F_TEXT), 16, move msg)
+}
+
+pub fn Screen.radio(mut v: Screen, x: i64, y: i64, label: str, on: bool, move msg: Msg) {
+    v.icon(x, y + 1, 14, if on { "radio_on" } else { "radio" }, true)
+    v.text(x + 20, y, label, C_TEXT)
+    v.click(x, y, 20 + v.metrics.width(label, F_TEXT), 16, move msg)
+}
+
+/// Eingabefeld (QLineEdit). `focus` ist der Name des Felds, das gerade tippt.
+pub fn Screen.field(mut v: Screen, x: i64, y: i64, w: i64, which: str, value: str, hint: str, focus: str) {
+    let on = focus == which
+    v.ops.push(Op.Round { x, y, w, h: 23, fill: C_BASE, edge: if on { C_HIGHLIGHT } else { 0x4a4a4au32 } })
+    // Bei langem Text das Ende zeigen.
+    let room = w - 14
+    let from: u64 = 0
+    while from < value.len() && v.metrics.width(value[from..value.len()], F_TEXT) > room {
+        let (_, len) = next_char(value, from)
+        from += len
+    }
+    let shown = value[from..value.len()].clone()
+    if value.is_empty() && !on {
+        v.label(x + 6, y + 3, room, hint, C_DISABLED)
+    } else {
+        v.text(x + 6, y + 3, shown, C_TEXT)
+    }
+    if on {
+        v.fill(x + 6 + v.metrics.width(shown, F_TEXT), y + 4, 1, 15, C_TEXT)
+        v.focus_value = value.clone()
+    }
+    v.click(x, y, w, 23, Msg.Focus(which.clone()))
+}
+
+/// Zeile einer Liste oder Tabelle: ausgewählt = rot mit schwarzer Schrift.
+/// Gibt die Textfarbe der Zeile zurück.
+pub fn Screen.row(mut v: Screen, x: i64, y: i64, w: i64, h: i64, on: bool, alternate: bool, move msg: Msg) -> u32 {
+    if on {
+        v.fill(x, y, w, h, C_HIGHLIGHT)
+    } else if v.over(x, y, w, h) {
+        v.fill(x, y, w, h, 0x3a3a3au32)
+    } else if alternate {
+        v.fill(x, y, w, h, C_ALT)
+    }
+    v.click(x, y, w, h, move msg)
+    if on { C_HIGHLIGHT_TEXT } else { C_TEXT }
+}
+
+/// Spaltenüberschriften einer Tabelle.
+pub fn Screen.header(mut v: Screen, x: i64, y: i64, w: i64, names: Vec<str>, offsets: Vec<i64>) {
+    v.ops.push(Op.Shade { x, y, w, h: 21, top: 0x434343u32, bottom: 0x383838u32 })
+    v.fill(x, y + 21, w, 1, C_OUTLINE)
+    for i in 0..names.len() {
+        v.text(x + offsets[i] + 6, y + 2, names[i], C_TEXT)
+        if i > 0 { v.fill(x + offsets[i], y + 3, 1, 15, C_OUTLINE) }
+    }
+}
+
+/// Beginnt einen scrollbaren Bereich; liefert die y-Position der ersten Zeile.
+pub fn Screen.list_begin(mut v: Screen, x: i64, y: i64, w: i64, h: i64, content: i64, scroll: i64) -> i64 {
+    v.scroll_max = std.num.max(content - h, 0)
+    let offset = std.num.min(scroll, v.scroll_max)
+    if v.scroll_max > 0 {
+        let bar = std.num.max(h * h / content, 20)
+        v.fill(x + w - 12, y, 12, h, 0x2b2b2bu32)
+        v.bevel(x + w - 11, y + (h - bar) * offset / v.scroll_max, 10, bar, false, false)
+    }
+    v.clip_top = y
+    v.clip_bottom = y + h
+    v.ops.push(Op.Clip { x, y, w: if v.scroll_max > 0 { w - 12 } else { w }, h })
+    y - offset
+}
+
+pub fn Screen.list_end(mut v: Screen) {
+    v.ops.push(Op.Unclip)
+    v.clip_top = 0
+    v.clip_bottom = 100000
+}
+
+/// Eingerahmte Fläche für Listen (QAbstractItemView).
+pub fn Screen.sunken(mut v: Screen, x: i64, y: i64, w: i64, h: i64) {
+    v.fill(x, y, w, h, C_BASE)
+    v.frame(x - 1, y - 1, w + 2, h + 2, 0x454545u32)
+}
+
+/// Gruppenrahmen (QGroupBox) mit Überschrift; Inhalt beginnt bei y + 28.
+pub fn Screen.group(mut v: Screen, x: i64, y: i64, w: i64, h: i64, title: str) {
+    v.styled(x + 2, y, title, C_TEXT, F_BOLD)
+    v.frame(x, y + 19, w, h - 19, 0x4a4a4au32)
+}
+
+/// Aufklappmenü (QMenu). Wird zuletzt gezeichnet und fängt Klicks daneben ab.
+pub fn Screen.menu(mut v: Screen, x: i64, y: i64, move items: Vec<MenuItem>, close: str) {
+    v.click(0, 0, v.w, v.h, Msg.Menu(close.clone()))
+    let w: i64 = 120
+    let h: i64 = 6
+    for item in items {
+        w = std.num.max(w, v.metrics.width(item.label, F_TEXT) + 56)
+        h += if item.label == "-" { 7 } else { 22 }
+    }
+    let left = std.num.max(std.num.min(x, v.w - w - 2), 2)
+    let top = std.num.max(std.num.min(y, v.h - h - 2), 2)
+    v.fill(left, top, w, h, 0x262626u32)
+    v.frame(left - 1, top - 1, w + 2, h + 2, 0x4a4a4au32)
+    let iy = top + 3
+    for item in items {
+        if item.label == "-" {
+            v.fill(left + 6, iy + 3, w - 12, 1, 0x4a4a4au32)
+            iy += 7
+        } else {
+            let on = v.over(left + 2, iy, w - 4, 22)
+            if on { v.fill(left + 2, iy, w - 4, 22, C_HIGHLIGHT) }
+            if !item.icon.is_empty() { v.icon(left + 7, iy + 3, 16, item.icon, true) }
+            v.text(left + 30, iy + 3, item.label, if on { C_HIGHLIGHT_TEXT } else { C_TEXT })
+            v.click(left, iy, w, 22, item.msg.clone())
+            iy += 22
+        }
+    }
+}

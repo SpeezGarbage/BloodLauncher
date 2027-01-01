@@ -1,0 +1,640 @@
+namespace bloodlauncher
+
+// Die Dialoge, jeder in einem eigenen Fenster, nach Prisms .ui-Dateien
+// (NewInstanceDialog, InstanceWindow, PageDialog, CopyInstanceDialog, AboutDialog ...).
+
+/// Breite der Seitenliste (PageContainer)
+const LIST: i64 = 148
+const LEFT: i64 = 158
+
+/// Fläche in Fensterpixeln und ob sich die Größe ändern lässt.
+pub fn dialog_size(page: Page) -> (i64, i64, bool) {
+    match page {
+        .Add => (730, 560, true),
+        .Edit => (800, 600, true),
+        .Settings | .Accounts | .Main => (760, 560, true),
+        .Copy => (440, 190, false),
+        .Delete => (440, 150, false),
+        .Group => (360, 130, false),
+        .About => (520, 400, false),
+        .Icon => (470, 340, false),
+    }
+}
+
+pub fn dialog_title(s: App) -> str {
+    match s.page {
+        .Add => "New Instance",
+        .Edit => "${s.edit.name} - Blood Launcher",
+        .Settings | .Accounts => "Blood Launcher Settings",
+        .Delete => "Confirm Deletion",
+        .Group => "Group name",
+        .Copy => "Copy Instance",
+        .About => "About Blood Launcher",
+        .Icon => "Pick icon",
+        .Main => "Blood Launcher",
+    }
+}
+
+/// Was die Eingabetaste in einem Dialog auslöst.
+pub fn default_action(s: App) -> Option<Msg> {
+    match s.page {
+        .Add => {
+            if s.source == "vanilla" { Option.Some(Msg.Create) }
+            else if s.source == "import" { Option.Some(Msg.Import) }
+            else { Option.Some(Msg.Search) }
+        }
+        .Group => Option.Some(Msg.SaveGroup),
+        .Copy => Option.Some(Msg.DoCopy),
+        .Settings | .Accounts => Option.Some(Msg.SaveSettings),
+        _ => .None,
+    }
+}
+
+pub fn draw_dialog(mut v: Screen, s: App) {
+    v.begin(C_WINDOW)
+    match s.page {
+        .Add => page_add(mut v, s),
+        .Edit => page_edit(mut v, s),
+        .Settings | .Accounts => page_settings(mut v, s),
+        .Delete => page_delete(mut v, s),
+        .Group => page_group(mut v, s),
+        .Copy => page_copy(mut v, s),
+        .About => page_about(mut v, s),
+        .Icon => page_icon(mut v, s),
+        .Main => {}
+    }
+    if message_rows(s) > 0 { messages(mut v, s, v.w - 8, v.h - 38) }
+}
+
+// ---------------------------------------------------------------- Bausteine
+
+/// Seitenliste links; die gewählte Seite ist rot.
+fn page_list(mut v: Screen, names: Vec<str>, icons: Vec<str>, keys: Vec<str>, current: str, top: i64, source: bool) {
+    let h = v.h - top - 40
+    v.sunken(7, top + 1, LIST - 6, h - 2)
+    for i in 0..names.len() {
+        let y = top + 3 + i.to_i64() * 30
+        if y + 30 > top + h { break }
+        let msg = if source { Msg.Source(keys[i].clone()) } else { Msg.Tab(keys[i].clone()) }
+        let color = v.row(9, y, LIST - 10, 30, keys[i] == current, false, move msg)
+        v.icon(13, y + 3, 24, icons[i], true)
+        v.label(43, y + 7, LIST - 47, names[i], color)
+    }
+}
+
+/// Seitenüberschrift: fett und etwas größer.
+fn title(mut v: Screen, y: i64, text: str) {
+    v.styled(LEFT, y, text, C_TEXT, F_HEADER)
+}
+
+/// Knöpfe unten rechts.
+fn buttons(mut v: Screen, ok: str, move accept: Msg, cancel: str, enabled: bool) {
+    let y = v.h - 32
+    v.push(v.w - 178, y, 80, ok, enabled, true, move accept)
+    v.push(v.w - 90, y, 80, cancel, true, false, Msg.Close)
+}
+
+/// Knopf in der rechten Aktionsleiste einer Seite (Prisms WideBar).
+fn action(mut v: Screen, i: i64, label: str, enabled: bool, move msg: Msg) {
+    v.tool(v.w - 128, 34 + i * 26, 122, 24, "", 16, label, enabled, move msg)
+}
+
+fn action_bar(mut v: Screen) {
+    v.fill(v.w - 134, 34, 1, v.h - 74, C_OUTLINE)
+}
+
+/// Beschriftung und Eingabefeld in einer Zeile.
+fn form_row(mut v: Screen, x: i64, y: i64, w: i64, label_width: i64, label: str, which: str, value: str, hint: str, focus: str) {
+    v.text(x, y + 3, label, C_TEXT)
+    v.field(x + label_width, y, w - label_width, which, value, hint, focus)
+}
+
+fn version_visible(s: App, kind: str) -> bool {
+    if kind == "release" { s.releases }
+    else if kind == "snapshot" { s.snapshots }
+    else if kind == "old_beta" { s.betas }
+    else if kind == "old_alpha" { s.alphas }
+    else { true }
+}
+
+/// Versionstabelle mit Suchfeld darunter.
+fn version_table(mut v: Screen, s: App, x: i64, y: i64, w: i64, h: i64, current: str) {
+    let shown: Vec<u64> = []
+    for i in 0..s.versions.len() {
+        if !version_visible(s, s.versions[i].kind) { continue }
+        if !s.filter.is_empty() && !s.versions[i].id.contains(s.filter) { continue }
+        shown.push(i)
+    }
+    v.sunken(x, y, w, h - 27)
+    v.header(x, y, w, ["Version", "Type"], [0, w - 130])
+    let top = y + 22
+    let height = h - 49
+    let row = v.list_begin(x, top, w, height, shown.len().to_i64() * 19, s.scroll)
+    for k in 0..shown.len() {
+        let ry = row + k.to_i64() * 19
+        if ry + 19 < top || ry > top + height { continue }
+        let i = shown[k]
+        let color = v.row(x, ry, w - 12, 19, s.versions[i].id == current, k % 2 == 1, Msg.PickVersion(s.versions[i].id.clone()))
+        v.text(x + 6, ry + 1, s.versions[i].id, color)
+        v.text(x + w - 124, ry + 1, s.versions[i].kind, color)
+    }
+    v.list_end()
+    v.field(x - 1, y + h - 23, w + 2, "filter", s.filter, "Search", s.focus)
+}
+
+/// Filterkästchen rechts neben der Versionstabelle.
+fn version_filters(mut v: Screen, s: App, x: i64, y: i64) {
+    v.styled(x, y, "Filter", C_TEXT, F_BOLD)
+    v.check(x, y + 24, "Releases", s.releases, Msg.Filter("release"))
+    v.check(x, y + 44, "Snapshots", s.snapshots, Msg.Filter("snapshot"))
+    v.check(x, y + 64, "Betas", s.betas, Msg.Filter("old_beta"))
+    v.check(x, y + 84, "Alphas", s.alphas, Msg.Filter("old_alpha"))
+    v.push(x, y + 110, 100, "Refresh", true, false, Msg.Update)
+}
+
+fn loader_radios(mut v: Screen, x: i64, y: i64, current: str) {
+    let keys: Vec<str> = ["vanilla", "neoforge", "forge", "fabric", "quilt"]
+    let names: Vec<str> = ["None", "NeoForge", "Forge", "Fabric", "Quilt"]
+    let cx = x
+    for i in 0..keys.len() {
+        v.radio(cx, y, names[i], keys[i] == current, Msg.PickLoader(keys[i].clone()))
+        cx += v.metrics.width(names[i], F_TEXT) + 40
+    }
+}
+
+fn modrinth_panel(mut v: Screen, s: App, x: i64, y: i64, w: i64, h: i64) {
+    v.field(x, y, w - 86, "query", s.query, "Search and filter...", s.focus)
+    v.push(x + w - 80, y - 1, 80, "Search", true, false, Msg.Search)
+    let top = y + 30
+    let height = h - 30
+    v.sunken(x + 1, top, w - 2, height)
+    let row = v.list_begin(x + 1, top, w - 2, height, s.hits.len().to_i64() * 40, s.scroll)
+    for i in 0..s.hits.len() {
+        let ry = row + i.to_i64() * 40
+        if ry + 40 < top || ry > top + height { continue }
+        if i % 2 == 1 { v.fill(x + 1, ry, w - 14, 40, C_ALT) }
+        let head = "${s.hits[i].title} - ${s.hits[i].author} (${s.hits[i].downloads})"
+        let short = v.metrics.fit(head, w - 110, F_BOLD)
+        v.styled(x + 8, ry + 3, short, C_TEXT, F_BOLD)
+        v.label(x + 8, ry + 21, w - 110, s.hits[i].description, 0xb0b0b0u32)
+        v.push(x + w - 96, ry + 8, 74, "Install", true, false, Msg.Install(i))
+    }
+    v.list_end()
+}
+
+// ---------------------------------------------------------------- Neue Instanz
+
+fn page_add(mut v: Screen, s: App) {
+    // Kopf: Symbol, Name, Gruppe
+    v.bevel(8, 8, 62, 58, false, false)
+    v.image(15, 13, 48, 48, "i_grass@48")
+    let hint = if s.loader == "vanilla" { s.mc.clone() } else { "${s.mc} ${s.loader}" }
+    form_row(mut v, 80, 10, v.w - 88, 60, "Name:", "name", s.name, hint, s.focus)
+    form_row(mut v, 80, 41, v.w - 88, 60, "Group:", "group", s.group, "", s.focus)
+    page_list(mut v, ["Custom", "Import", "Modrinth"], ["minecraft", "viewfolder", "modrinth"], ["vanilla", "import", "modrinth"], s.source, 74, true)
+    let w = v.w - LEFT - 8
+    let bottom = v.h - 40
+    if s.source == "vanilla" {
+        title(mut v, 78, "Custom")
+        let table = bottom - 102 - 80
+        version_table(mut v, s, LEFT, 102, w - 130, table, s.mc)
+        version_filters(mut v, s, v.w - 118, 102)
+        v.group(LEFT, bottom - 72, w, 68, "Mod Loader")
+        loader_radios(mut v, LEFT + 12, bottom - 38, s.loader)
+        buttons(mut v, "OK", Msg.Create, "Cancel", !s.mc.is_empty())
+    } else if s.source == "modrinth" {
+        title(mut v, 78, "Modrinth")
+        modrinth_panel(mut v, s, LEFT, 102, w, bottom - 106)
+        v.push(v.w - 90, v.h - 32, 80, "Cancel", true, false, Msg.Close)
+    } else {
+        title(mut v, 78, "Import")
+        v.text(LEFT, 106, "Local file or link to a direct download:", C_TEXT)
+        v.field(LEFT, 128, w - 86, "path", s.path, "http://", s.focus)
+        v.push(v.w - 88, 127, 80, "Browse", true, false, Msg.Browse)
+        v.text(LEFT, 166, "The following file types are supported:", C_TEXT)
+        v.text(LEFT + 12, 188, "- Blood Launcher and Prism / MultiMC instances (.zip)", C_TEXT)
+        v.text(LEFT + 12, 206, "- Modrinth packs (.mrpack)", C_TEXT)
+        v.text(LEFT + 12, 224, "- CurseForge overrides (.zip)", C_TEXT)
+        buttons(mut v, "OK", Msg.Import, "Cancel", !s.path.is_empty())
+    }
+}
+
+// ---------------------------------------------------------------- Instanz bearbeiten
+
+fn page_edit(mut v: Screen, s: App) {
+    let names: Vec<str> = ["Minecraft Log", "Version", "Mods", "Resource packs", "Shader packs", "Notes", "Worlds", "Servers", "Screenshots", "Settings"]
+    let keys: Vec<str> = ["log", "version", "mods", "resourcepacks", "shaderpacks", "notes", "saves", "servers", "screenshots", "settings"]
+    let icons: Vec<str> = ["log", "minecraft", "loadermods", "resourcepacks", "shaderpacks", "notes", "worlds", "server", "screenshots", "instance-settings"]
+    page_list(mut v, names, icons, keys, s.tab, 6, false)
+    for i in 0..keys.len() {
+        if keys[i] == s.tab { title(mut v, 8, names[i]) }
+    }
+    if s.tab == "version" { tab_version(mut v, s) }
+    else if s.tab == "settings" { tab_settings(mut v, s) }
+    else if s.tab == "servers" { tab_servers(mut v, s) }
+    else if s.tab == "log" { tab_log(mut v, s) }
+    else if s.tab == "notes" { tab_notes(mut v, s) }
+    else { tab_files(mut v, s) }
+    let running = running_for(s, s.edit.id) is .Some(_)
+    let y = v.h - 32
+    v.push(v.w - 266, y, 80, "Launch", !running, false, Msg.LaunchEdit)
+    v.push(v.w - 178, y, 80, "Kill", running, false, Msg.KillEdit)
+    v.push(v.w - 90, y, 80, "Close", true, true, Msg.CloseEdit)
+}
+
+fn loader_title(loader: str) -> str {
+    if loader == "neoforge" { "NeoForge" }
+    else if loader == "forge" { "Forge" }
+    else if loader == "fabric" { "Fabric Loader" }
+    else if loader == "quilt" { "Quilt Loader" }
+    else { loader.clone() }
+}
+
+fn tab_version(mut v: Screen, s: App) {
+    let w = v.w - LEFT - 142
+    let bottom = v.h - 40
+    action_bar(mut v)
+    if s.browse {
+        // "Change Version" / "Install Loader"
+        loader_radios(mut v, LEFT, 36, s.edit.loader)
+        let y: i64 = 60
+        if s.edit.loader != "vanilla" {
+            let cx = LEFT
+            for i in 0..s.loader_list.len() {
+                let bw = v.metrics.width(s.loader_list[i], F_TEXT) + 16
+                if cx + bw > LEFT + w {
+                    break
+                }
+                v.push(cx, y, bw, s.loader_list[i], true, s.loader_list[i] == s.edit.loader_version, Msg.PickLoaderVersion(s.loader_list[i].clone()))
+                cx += bw + 4
+            }
+            if !s.loader_list.is_empty() { y += 30 }
+        }
+        version_table(mut v, s, LEFT, y, w, bottom - y - 4, s.edit.mc)
+        action(mut v, 0, "OK", true, Msg.ApplyVersion)
+        action(mut v, 1, "Cancel", true, Msg.CancelVersion)
+        action(mut v, 3, if s.releases { "✓ Releases" } else { "Releases" }, true, Msg.Filter("release"))
+        action(mut v, 4, if s.snapshots { "✓ Snapshots" } else { "Snapshots" }, true, Msg.Filter("snapshot"))
+        action(mut v, 5, if s.betas { "✓ Betas" } else { "Betas" }, true, Msg.Filter("old_beta"))
+        action(mut v, 6, if s.alphas { "✓ Alphas" } else { "Alphas" }, true, Msg.Filter("old_alpha"))
+        return
+    }
+    v.sunken(LEFT, 34, w, bottom - 38)
+    v.header(LEFT, 34, w, ["Name", "Version"], [0, w - 180])
+    let color = v.row(LEFT, 56, w, 22, true, false, Msg.ShowBrowse)
+    v.icon(LEFT + 4, 59, 16, "minecraft", true)
+    v.text(LEFT + 24, 59, "Minecraft", color)
+    v.text(LEFT + w - 174, 59, s.edit.mc, color)
+    if s.edit.loader != "vanilla" {
+        let lv = if s.edit.loader_version.is_empty() { "newest" } else { s.edit.loader_version.clone() }
+        v.text(LEFT + 24, 81, loader_title(s.edit.loader), C_TEXT)
+        v.text(LEFT + w - 174, 81, lv, C_TEXT)
+    }
+    action(mut v, 0, "Change Version", true, Msg.ShowBrowse)
+    action(mut v, 1, "Install Loader", true, Msg.ShowBrowse)
+    action(mut v, 2, "Remove", s.edit.loader != "vanilla", Msg.RemoveLoader)
+    action(mut v, 4, "Open .minecraft", true, Msg.OpenFolder("edit"))
+    action(mut v, 5, "Reload", true, Msg.Reload)
+}
+
+fn tab_settings(mut v: Screen, s: App) {
+    let w = v.w - LEFT - 10
+    let x = LEFT + 12
+    let iw = w - 24
+    v.group(LEFT, 34, w, 84, "General")
+    form_row(mut v, x, 60, iw, 140, "Name:", "e_name", s.edit.name, "", s.focus)
+    form_row(mut v, x, 87, iw, 140, "Group:", "e_group", s.edit.group, "", s.focus)
+    v.group(LEFT, 128, w, 84, "Java Installation")
+    form_row(mut v, x, 154, iw, 140, "Java Executable:", "e_java", s.edit.java_path, "Use launcher default", s.focus)
+    form_row(mut v, x, 181, iw, 140, "Java Arguments:", "e_jvm", s.edit.jvm_args, "", s.focus)
+    v.group(LEFT, 222, w, 57, "Memory")
+    form_row(mut v, x, 248, 280, 140, "Maximum (-Xmx):", "e_mem", s.f_mem, "default", s.focus)
+    v.text(x + 288, 251, "MiB", C_TEXT)
+    v.group(LEFT, 289, w, 57, "Game")
+    form_row(mut v, x, 315, iw, 140, "Server address:", "e_server", s.edit.server, "", s.focus)
+}
+
+fn tab_notes(mut v: Screen, s: App) {
+    let w = v.w - LEFT - 10
+    let h = v.h - 78
+    v.sunken(LEFT, 34, w, h)
+    let on = s.focus == "e_notes"
+    let y: i64 = 40
+    let last: i64 = LEFT + 6
+    let lines: Vec<str> = []
+    for raw in s.edit.notes.split("\n") {
+        for part in v.metrics.wrap(raw, w - 16, F_TEXT, 40) { lines.push(part.clone()) }
+    }
+    for i in 0..lines.len() {
+        if y + 16 > 34 + h { break }
+        v.text(LEFT + 6, y, lines[i], C_TEXT)
+        last = LEFT + 6 + v.metrics.width(lines[i], F_TEXT)
+        y += 16
+    }
+    if on {
+        v.fill(last, std.num.max(y - 16, 40), 1, 15, C_TEXT)
+        v.focus_value = s.edit.notes.clone()
+        v.frame(LEFT - 1, 33, w + 2, h + 2, C_HIGHLIGHT)
+    }
+    v.click(LEFT, 34, w, h, Msg.Focus("e_notes"))
+}
+
+fn tab_files(mut v: Screen, s: App) {
+    let mods = s.tab == "mods"
+    let packs = s.tab == "mods" || s.tab == "resourcepacks" || s.tab == "shaderpacks"
+    let w = v.w - LEFT - 142
+    let bottom = v.h - 40
+    action_bar(mut v)
+    if packs && s.browse {
+        modrinth_panel(mut v, s, LEFT, 34, w, bottom - 38)
+        action(mut v, 0, "Back", true, Msg.ShowBrowse)
+        return
+    }
+    let enabled: u64 = 0
+    for item in s.items {
+        if !item.ends_with(".disabled") { enabled += 1 }
+    }
+    v.sunken(LEFT, 34, w, bottom - 62)
+    if mods {
+        v.header(LEFT, 34, w, ["Enable", "Name"], [0, 58])
+    } else {
+        v.header(LEFT, 34, w, ["Name"], [0])
+    }
+    let top: i64 = 56
+    let height = bottom - 62 - 22
+    let row = v.list_begin(LEFT, top, w, height, s.items.len().to_i64() * 20, s.scroll)
+    for i in 0..s.items.len() {
+        let ry = row + i.to_i64() * 20
+        if ry + 20 < top || ry > top + height { continue }
+        let off = s.items[i].ends_with(".disabled")
+        let color = v.row(LEFT, ry, w - 12, 20, i == s.row, i % 2 == 1, Msg.Row(i))
+        let tx = LEFT + 6
+        if mods {
+            v.box(LEFT + 20, ry + 3, !off)
+            v.click(LEFT + 16, ry, 24, 20, Msg.ToggleItem(i))
+            tx = LEFT + 64
+        }
+        // Wie Prism: die Endung ".disabled" nicht anzeigen.
+        v.label(tx, ry + 2, LEFT + w - tx - 16, s.items[i].replace(".disabled", ""), if off && i != s.row { C_DISABLED } else { color })
+    }
+    v.list_end()
+    let count = "${s.items.len()} installed, $enabled enabled"
+    v.text(LEFT + 2, bottom - 22, if packs { count } else { "${s.items.len()} items" }, C_TEXT)
+
+    let picked = s.row < s.items.len()
+    let off = picked && s.items[s.row].ends_with(".disabled")
+    let remove = if s.confirm { "Really delete?" } else if s.tab == "saves" || s.tab == "screenshots" { "Delete" } else { "Remove" }
+    let i: i64 = 0
+    if packs {
+        action(mut v, 0, "Add File", true, Msg.AddFile)
+        i = 1
+    }
+    action(mut v, i, remove, picked, if s.confirm { Msg.DeleteItem(s.row) } else { Msg.AskDelete })
+    i += 1
+    if mods {
+        action(mut v, i, "Enable", picked && off, Msg.ToggleItem(s.row))
+        action(mut v, i + 1, "Disable", picked && !off, Msg.ToggleItem(s.row))
+        i += 2
+    }
+    if packs {
+        action(mut v, i, "Download", true, Msg.ShowBrowse)
+        i += 1
+    }
+    if s.tab == "saves" {
+        action(mut v, i, "Copy", picked, Msg.BackupItem(s.row))
+        i += 1
+    }
+    if s.tab == "screenshots" {
+        action(mut v, i, "Open", picked, Msg.OpenItem(s.row))
+        i += 1
+    }
+    action(mut v, i, "View Folder", true, Msg.OpenFolder("edit"))
+    action(mut v, i + 1, "Refresh", true, Msg.Reload)
+}
+
+fn tab_servers(mut v: Screen, s: App) {
+    let w = v.w - LEFT - 142
+    let bottom = v.h - 40
+    action_bar(mut v)
+    v.sunken(LEFT, 34, w, bottom - 94)
+    v.header(LEFT, 34, w, ["Name", "Address"], [0, w / 2])
+    let top: i64 = 56
+    let height = bottom - 94 - 22
+    let row = v.list_begin(LEFT, top, w, height, s.servers.len().to_i64() * 20, s.scroll)
+    for i in 0..s.servers.len() {
+        let ry = row + i.to_i64() * 20
+        if ry + 20 < top || ry > top + height { continue }
+        let color = v.row(LEFT, ry, w - 12, 20, i == s.row, i % 2 == 1, Msg.Row(i))
+        v.label(LEFT + 6, ry + 2, w / 2 - 12, s.servers[i].name, color)
+        v.label(LEFT + w / 2 + 6, ry + 2, w / 2 - 24, s.servers[i].ip, color)
+    }
+    v.list_end()
+    form_row(mut v, LEFT, bottom - 52, w, 64, "Name:", "server_name", s.server_name, "Server name", s.focus)
+    form_row(mut v, LEFT, bottom - 25, w, 64, "Address:", "ip", s.ip, "Address", s.focus)
+    let picked = s.row < s.servers.len()
+    action(mut v, 0, "Add", !s.ip.is_empty(), Msg.AddServer)
+    action(mut v, 1, "Remove", picked, Msg.RemoveServer(s.row))
+    action(mut v, 2, "Join", picked, Msg.JoinServer(s.row))
+    action(mut v, 3, "Refresh", true, Msg.Reload)
+}
+
+fn tab_log(mut v: Screen, s: App) {
+    let w = v.w - LEFT - 10
+    let bottom = v.h - 40
+    v.push(LEFT, 34, 80, "Copy", !s.items.is_empty(), false, Msg.CopyLog)
+    v.push(LEFT + 86, 34, 100, "View Folder", true, false, Msg.OpenFolder("edit"))
+    v.push(LEFT + 192, 34, 80, "Refresh", true, false, Msg.Reload)
+    let top: i64 = 66
+    let height = bottom - top - 4
+    v.sunken(LEFT, top, w, height)
+    let n = s.items.len()
+    // `scroll` groß = ans Ende geheftet, wie Prisms "Keep updating".
+    let row = v.list_begin(LEFT, top, w, height, n.to_i64() * 14 + 6, s.scroll)
+    if n == 0 { v.text(LEFT + 6, row + 5, "No log yet.", C_DISABLED) }
+    for i in 0..n {
+        let ry = row + 3 + i.to_i64() * 14
+        if ry + 14 < top || ry > top + height { continue }
+        let bad = s.items[i].contains("ERROR") || s.items[i].contains("Exception") || s.items[i].contains("FATAL")
+        let short = v.metrics.fit(s.items[i], w - 22, F_MONO)
+        v.styled(LEFT + 5, ry, short, if bad { 0xff7b72u32 } else { C_TEXT }, F_MONO)
+    }
+    v.list_end()
+}
+
+// ---------------------------------------------------------------- Einstellungen
+
+fn page_settings(mut v: Screen, s: App) {
+    let names: Vec<str> = ["Launcher", "Appearance", "Minecraft", "Java", "Accounts", "APIs"]
+    let keys: Vec<str> = ["launcher", "appearance", "minecraft", "java", "accounts", "apis"]
+    page_list(mut v, names, ["launcher", "appearance", "minecraft", "java", "accounts", "custom-commands"], keys, s.tab, 6, false)
+    for i in 0..keys.len() {
+        if keys[i] == s.tab { title(mut v, 8, names[i]) }
+    }
+    let w = v.w - LEFT - 10
+    let x = LEFT + 12
+    let iw = w - 24
+    if s.tab == "appearance" {
+        v.group(LEFT, 34, w, 60, "Cat")
+        v.check(x, 62, "Show cat", s.draft.cat, Msg.ToggleSetting("cat"))
+    } else if s.tab == "minecraft" {
+        v.group(LEFT, 34, w, 62, "Game Window")
+        v.text(x, 63, "Window Size:", C_TEXT)
+        v.field(x + 110, 60, 80, "width", s.f_width, "", s.focus)
+        v.text(x + 198, 63, "×", C_TEXT)
+        v.field(x + 214, 60, 80, "height", s.f_height, "", s.focus)
+        v.text(x + 302, 63, "pixels", C_TEXT)
+        v.group(LEFT, 108, w, 84, "General")
+        v.check(x, 136, "When the game is launched, show the console window", s.draft.show_console, Msg.ToggleSetting("console"))
+        v.check(x, 160, "When the game window opens, quit the launcher", s.draft.close_on_launch, Msg.ToggleSetting("close"))
+    } else if s.tab == "java" {
+        v.group(LEFT, 34, w, 150, "Java Installation")
+        form_row(mut v, x, 60, iw, 120, "Java Executable:", "java", s.draft.java_path, "Auto-detect", s.focus)
+        v.text(x, 92, "Detected:", C_TEXT)
+        for i in 0..s.javas.len() {
+            if i >= 4 { break }
+            let y = 90 + i.to_i64() * 22
+            let color = v.row(x + 120, y, iw - 120, 22, s.javas[i] == s.draft.java_path, i % 2 == 1, Msg.PickJava(s.javas[i].clone()))
+            v.label(x + 126, y + 3, iw - 134, s.javas[i], color)
+        }
+        v.group(LEFT, 196, w, 84, "Memory")
+        form_row(mut v, x, 222, 300, 180, "Minimum (-Xms):", "min", s.f_min, "", s.focus)
+        v.text(x + 308, 225, "MiB", C_TEXT)
+        form_row(mut v, x, 249, 300, 180, "Maximum (-Xmx):", "max", s.f_max, "", s.focus)
+        v.text(x + 308, 252, "MiB", C_TEXT)
+        v.group(LEFT, 292, w, 58, "Java Arguments")
+        v.field(x, 320, iw, "jvm", s.draft.jvm_args, "", s.focus)
+    } else if s.tab == "accounts" {
+        accounts_page(mut v, s)
+    } else if s.tab == "apis" {
+        v.group(LEFT, 34, w, 84, "Microsoft Authentication")
+        form_row(mut v, x, 60, iw, 100, "Client ID:", "client", s.draft.msa_client_id, "Built-in", s.focus)
+        v.text(x, 92, "Leave empty to use the built-in one.", C_DISABLED)
+    } else {
+        v.group(LEFT, 34, w, 84, "User Interface")
+        v.text(x, 62, "Instance Sorting", C_TEXT)
+        v.radio(x + 130, 62, "By name", !s.draft.sort_by_playtime, Msg.SortBy(false))
+        v.radio(x + 130, 86, "By total time played", s.draft.sort_by_playtime, Msg.SortBy(true))
+    }
+    buttons(mut v, "OK", Msg.SaveSettings, "Cancel", true)
+}
+
+fn accounts_page(mut v: Screen, s: App) {
+    let w = v.w - LEFT - 142
+    let bottom = v.h - 40
+    action_bar(mut v)
+    v.sunken(LEFT, 34, w, bottom - 70)
+    v.header(LEFT, 34, w, ["Username", "Type"], [0, w - 130])
+    let picked = s.row < s.accounts.list.len()
+    for i in 0..s.accounts.list.len() {
+        let y = 56 + i.to_i64() * 22
+        if y + 22 > bottom - 40 { break }
+        let color = v.row(LEFT, y, w, 22, i == s.row, i % 2 == 1, Msg.Row(i))
+        v.box(LEFT + 6, y + 4, s.accounts.list[i].name == s.settings.selected_account)
+        v.label(LEFT + 28, y + 3, w - 170, s.accounts.list[i].name, color)
+        v.text(LEFT + w - 124, y + 3, s.accounts.list[i].kind, color)
+    }
+    if owns_game(s.accounts) {
+        form_row(mut v, LEFT, bottom - 28, w, 110, "Offline name:", "offline", s.offline_name, "Player name", s.focus)
+    } else {
+        v.label(LEFT, bottom - 25, w, "Offline accounts need a Microsoft account that owns Minecraft.", C_DISABLED)
+    }
+    let name = if picked { s.accounts.list[s.row].name.clone() } else { "" }
+    action(mut v, 0, "Add Microsoft", true, Msg.Login)
+    action(mut v, 1, "Add Offline", owns_game(s.accounts) && !s.offline_name.is_empty(), Msg.AddOffline)
+    action(mut v, 2, "Remove", picked, Msg.RemoveAccount(name.clone()))
+    action(mut v, 3, "Set Default", picked, Msg.SelectAccount(name.clone()))
+    action(mut v, 4, "No Default", true, Msg.SelectAccount(""))
+}
+
+// ---------------------------------------------------------------- kleine Dialoge
+
+fn page_delete(mut v: Screen, s: App) {
+    let .Some(i) = selected_instance(s) else { return }
+    v.icon(14, 16, 24, "delete", true)
+    let first = v.metrics.fit("You are about to delete \"${s.instances[i].name}\".", v.w - 64, F_TEXT)
+    v.text(52, 18, first, C_TEXT)
+    v.text(52, 38, "The instance will be permanently deleted!", C_TEXT)
+    v.text(52, 70, "Are you sure?", C_TEXT)
+    v.push(v.w - 178, v.h - 32, 80, "Yes", true, false, Msg.Delete)
+    v.push(v.w - 90, v.h - 32, 80, "No", true, true, Msg.Close)
+}
+
+fn page_group(mut v: Screen, s: App) {
+    v.text(12, 14, "Enter a new group name.", C_TEXT)
+    v.field(12, 40, v.w - 24, "group", s.group, "", s.focus)
+    buttons(mut v, "OK", Msg.SaveGroup, "Cancel", true)
+}
+
+fn page_copy(mut v: Screen, s: App) {
+    if selected_instance(s) is .Some(i) {
+        v.image((v.w - 48) / 2, 10, 48, 48, "i_${icon_key(s.instances[i].icon)}@48")
+    }
+    form_row(mut v, 12, 72, v.w - 24, 70, "Name:", "name", s.name, "", s.focus)
+    form_row(mut v, 12, 101, v.w - 24, 70, "Group:", "group", s.group, "", s.focus)
+    buttons(mut v, "OK", Msg.DoCopy, "Cancel", !s.name.is_empty())
+}
+
+fn page_about(mut v: Screen, s: App) {
+    v.image((v.w - 72) / 2, 10, 72, 72, "logo")
+    let name = "Blood Launcher"
+    v.styled((v.w - v.metrics.width(name, F_TITLE)) / 2, 86, name, C_TEXT, F_TITLE)
+    let tabs: Vec<str> = ["About", "Credits", "License"]
+    let keys: Vec<str> = ["about", "credits", "license"]
+    for i in 0..tabs.len() {
+        let x = 12 + i.to_i64() * 82
+        let on = s.tab == keys[i]
+        v.bevel(x, 126, 82, 24, on, !on)
+        v.centered(x, 130, 82, tabs[i], C_TEXT)
+        v.click(x, 126, 82, 24, Msg.Tab(keys[i].clone()))
+    }
+    v.sunken(13, 151, v.w - 26, v.h - 151 - 42)
+    let lines: Vec<str> = if s.tab == "credits" {
+        [
+            "Icons and cat picture: Prism Launcher and MultiMC contributors,",
+            "\"Simple (Colored)\" icons by pexner. Recolored red for Blood Launcher.",
+            "https://github.com/PrismLauncher/PrismLauncher",
+            "",
+            "Written in the Blood programming language.",
+            "https://github.com/anomalyco/blood",
+        ]
+    } else if s.tab == "license" {
+        [
+            "The bundled icons and the cat picture are licensed under the",
+            "GNU General Public License version 3.0.",
+            "",
+            "If you pass this program on, you must do so under the GPL 3.0,",
+            "together with its source code.",
+            "",
+            "Full text: art/prism/LICENSE-GPL-3.0.txt",
+        ]
+    } else {
+        [
+            "Version $VERSION",
+            "A small Minecraft launcher in the style of Prism Launcher.",
+            "Not affiliated with Mojang, Microsoft or Prism Launcher.",
+            "",
+            "Data folder:",
+            s.root.clone(),
+        ]
+    }
+    for i in 0..lines.len() {
+        v.label(22, 158 + i.to_i64() * 18, v.w - 44, lines[i], C_TEXT)
+    }
+    v.push(v.w - 90, v.h - 32, 80, "Close", true, true, Msg.Close)
+}
+
+fn page_icon(mut v: Screen, s: App) {
+    let names = instance_icons()
+    v.sunken(11, 11, v.w - 22, v.h - 54)
+    for i in 0..names.len() {
+        let col = (i % 8u64).to_i64()
+        let line = (i / 8u64).to_i64()
+        let x = 14 + col * 55
+        let y = 14 + line * 58
+        let on = s.edit.icon == names[i]
+        if on { v.fill(x, y, 54, 56, C_HIGHLIGHT) } else if v.over(x, y, 54, 56) { v.fill(x, y, 54, 56, 0x3a3a3au32) }
+        v.image(x + 3, y + 4, 48, 48, "i_${names[i]}@48")
+        v.click(x, y, 54, 56, Msg.PickIcon(names[i].clone()))
+    }
+    v.push(v.w - 90, v.h - 32, 80, "Cancel", true, false, Msg.Close)
+}

@@ -1,0 +1,237 @@
+namespace bloodlauncher
+
+// Mojangs Versionsdaten: Manifest, version.json, Regeln, Bibliotheken, Argumente.
+
+pub struct VersionRef {
+    pub id: str
+    pub kind: str
+    pub url: str
+}
+
+pub struct Library {
+    /// group:artifact[:classifier], zum Überschreiben durch Loader-Profile
+    pub key: str
+    pub path: str
+    pub url: str
+    pub sha1: str
+    pub size: u64
+    pub native: bool
+}
+
+pub struct VersionInfo {
+    pub id: str = ""
+    pub kind: str = "release"
+    pub main_class: str = ""
+    pub asset_id: str = ""
+    pub asset_url: str = ""
+    pub asset_sha1: str = ""
+    pub client_url: str = ""
+    pub client_sha1: str = ""
+    pub client_size: u64 = 0
+    pub java_component: str = "jre-legacy"
+    pub game_args: Vec<str> = []
+    pub jvm_args: Vec<str> = []
+    pub libs: Vec<Library> = []
+    pub quick_play: bool = false
+    /// Mojangs Log4j-Einstellung; bei 1.7 bis 1.16 schließt sie die Log4Shell-Lücke.
+    pub log_id: str = ""
+    pub log_url: str = ""
+    pub log_sha1: str = ""
+    pub log_arg: str = ""
+}
+
+pub fn version_list(root: str, refresh: bool) -> Vec<VersionRef> needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let path = "$root/meta/version_manifest.json"
+    let url = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+    let v = if refresh || !exists(path) { fetch_meta(url, path)? } else { parse_json(read_text(path)?)? }
+    let out: Vec<VersionRef> = []
+    if v.get_view("versions") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(e) {
+                out.push(VersionRef { id: jstr(e, "id"), kind: jstr(e, "type"), url: jstr(e, "url") })
+            }
+        }
+    }
+    out
+}
+
+pub fn version_json(root: str, id: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let path = "$root/versions/$id/$id.json"
+    if exists(path) { return parse_json(read_text(path)?)? }
+    for refresh in [false, true] {
+        for r in version_list(root, refresh)? {
+            if r.id == id { return fetch_meta(r.url, path)? }
+        }
+    }
+    fail Oops { msg: "Unknown version: $id" }
+}
+
+/// Maven-Koordinate "g:a:v[:classifier][@ext]" als relativer Pfad.
+pub fn maven_path(name: str) -> str {
+    let ext = "jar"
+    let coord = name.clone()
+    if name.contains("@") {
+        let at = name.split("@")
+        coord = at[0].clone()
+        ext = at[1].clone()
+    }
+    let p = coord.split(":")
+    if p.len() < 3 { return "" }
+    let group = p[0].replace(".", "/")
+    let file = "${p[1]}-${p[2]}"
+    if p.len() > 3 { file.push("-${p[3]}") }
+    "$group/${p[1]}/${p[2]}/$file.$ext"
+}
+
+fn library_key(name: str) -> str {
+    let p = name.split(":")
+    if p.len() < 3 { return name.clone() }
+    if p.len() > 3 { "${p[0]}:${p[1]}:${p[3]}" } else { "${p[0]}:${p[1]}" }
+}
+
+/// Wertet Mojangs "rules" für Windows x64 aus.
+pub fn rules_allow(v: std.json.Value) -> bool {
+    let .Some(rules) = v.get_view("rules") else { return true }
+    let allowed = false
+    for i in 0..rules.len() {
+        if rules.at_view(i) is .Some(rule) {
+            let matches = true
+            if rule.get_view("os") is .Some(os) {
+                let name = jstr(os, "name")
+                let arch = jstr(os, "arch")
+                if !name.is_empty() && name != "windows" { matches = false }
+                if arch == "x86" || arch == "arm64" { matches = false }
+            }
+            if rule.get_view("features") is .Some(f) {
+                if !(f.get_view("has_custom_resolution") is .Some(_)) { matches = false }
+            }
+            if matches { allowed = jstr(rule, "action") == "allow" }
+        }
+    }
+    allowed
+}
+
+fn parse_library(lib: std.json.Value, mut out: Vec<Library>) {
+    if !rules_allow(lib) { return }
+    let name = jstr(lib, "name")
+    let key = library_key(name)
+    let natives_key = ""
+    if lib.get_view("natives") is .Some(n) { natives_key = jstr(n, "windows").replace("$${arch}", "64") }
+
+    let had_downloads = false
+    if lib.get_view("downloads") is .Some(d) {
+        had_downloads = true
+        if d.get_view("artifact") is .Some(a) {
+            let path = jstr(a, "path")
+            let rel = if path.is_empty() { maven_path(name) } else { path }
+            out.push(Library { key: key.clone(), path: move rel, url: jstr(a, "url"), sha1: jstr(a, "sha1"), size: jnum(a, "size"), native: false })
+        }
+        if !natives_key.is_empty() {
+            if d.get_view("classifiers") is .Some(c) {
+                if c.get_view(natives_key) is .Some(a) {
+                    out.push(Library { key: "$key:$natives_key", path: jstr(a, "path"), url: jstr(a, "url"), sha1: jstr(a, "sha1"), size: jnum(a, "size"), native: true })
+                }
+            }
+        }
+    }
+    if !had_downloads {
+        let is_native = !natives_key.is_empty()
+        let full = if is_native { "$name:$natives_key" } else { name.clone() }
+        let rel = maven_path(full)
+        if rel.is_empty() { return }
+        let base = jstr(lib, "url")
+        if base.is_empty() { base = "https://libraries.minecraft.net/" }
+        if !base.ends_with("/") { base.push("/") }
+        out.push(Library { key: library_key(full), path: rel.clone(), url: "$base$rel", sha1: jstr(lib, "sha1"), size: jnum(lib, "size"), native: is_native })
+    }
+}
+
+fn parse_args(list: std.json.Value, mut out: Vec<str>) {
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(item) {
+            if item.as_str() is .Some(s) {
+                out.push(s.clone())
+            } else if rules_allow(item) {
+                if item.get_view("value") is .Some(value) {
+                    if value.as_str() is .Some(s) {
+                        out.push(s.clone())
+                    } else {
+                        for k in 0..value.len() {
+                            if value.at_view(k) is .Some(x) { out.push(x.as_str() ?? "") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Liest eine version.json und folgt `inheritsFrom` (Loader-Profile).
+pub fn resolve_version(root: str, id: str) -> VersionInfo needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let v = version_json(root, id)?
+    let parent = jstr(v, "inheritsFrom")
+    let info = if parent.is_empty() { VersionInfo {} } else { resolve_version(root, parent)? }
+    info.id = id.clone()
+
+    let kind = jstr(v, "type")
+    if !kind.is_empty() { info.kind = move kind }
+    let main_class = jstr(v, "mainClass")
+    if !main_class.is_empty() { info.main_class = move main_class }
+    if v.get_view("assetIndex") is .Some(a) {
+        info.asset_id = jstr(a, "id")
+        info.asset_url = jstr(a, "url")
+        info.asset_sha1 = jstr(a, "sha1")
+    }
+    if v.get_view("downloads") is .Some(d) {
+        if d.get_view("client") is .Some(c) {
+            info.client_url = jstr(c, "url")
+            info.client_sha1 = jstr(c, "sha1")
+            info.client_size = jnum(c, "size")
+        }
+    }
+    if v.get_view("logging") is .Some(l) {
+        if l.get_view("client") is .Some(c) {
+            info.log_arg = jstr(c, "argument")
+            if c.get_view("file") is .Some(f) {
+                info.log_id = jstr(f, "id")
+                info.log_url = jstr(f, "url")
+                info.log_sha1 = jstr(f, "sha1")
+            }
+        }
+    }
+    if v.get_view("javaVersion") is .Some(j) {
+        let component = jstr(j, "component")
+        if !component.is_empty() { info.java_component = move component }
+    }
+
+    let own: Vec<Library> = []
+    if v.get_view("libraries") is .Some(libs) {
+        for i in 0..libs.len() {
+            if libs.at_view(i) is .Some(lib) { parse_library(lib, mut own) }
+        }
+    }
+    let keys: Set<str> = Set.new()
+    for l in own { let _ = keys.insert(l.key.clone()) }
+    for l in info.libs {
+        if !keys.contains(l.key) {
+            own.push(Library { key: l.key.clone(), path: l.path.clone(), url: l.url.clone(), sha1: l.sha1.clone(), size: l.size, native: l.native })
+        }
+    }
+    info.libs = move own
+
+    let legacy = jstr(v, "minecraftArguments")
+    if !legacy.is_empty() {
+        info.game_args.clear()
+        for a in legacy.split(" ") {
+            if !a.is_empty() { info.game_args.push(a.clone()) }
+        }
+    }
+    if v.get_view("arguments") is .Some(args) {
+        if args.get_view("game") is .Some(g) {
+            parse_args(g, mut info.game_args)
+            if std.json.Value.encode(g.clone()).contains("quickPlayMultiplayer") { info.quick_play = true }
+        }
+        if args.get_view("jvm") is .Some(j) { parse_args(j, mut info.jvm_args) }
+    }
+    info
+}

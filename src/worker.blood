@@ -1,0 +1,68 @@
+namespace bloodlauncher
+
+// Lange Aufgaben laufen in einem zweiten Prozess derselben Exe, damit das Fenster nie einfriert.
+// Aufruf: BloodLauncher --worker <statusdatei> <aufgabe> <argumente...>
+
+pub fn run_worker(args: Vec<str>) -> u8 needs { Win, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if args.len() < 2 { return 2u8 }
+    let status = args[0].clone()
+    let kind = args[1].clone()
+    let root = data_dir()
+    let a = if args.len() > 2 { args[2].clone() } else { "" }
+    let b = if args.len() > 3 { args[3].clone() } else { "" }
+    let c = if args.len() > 4 { args[4].clone() } else { "" }
+    // Dateidialog: Windows lädt dafür den halben Explorer. In einem eigenen Prozess
+    // ist dieser Speicher danach wieder frei.
+    if kind == "dialog" {
+        let d = if args.len() > 5 { args[5].clone() } else { "" }
+        let e = if args.len() > 6 { args[6].clone() } else { "" }
+        let owner: u64 = try { std.num.parse_u64(a)? } catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        }
+        let picked = file_dialog(owner, !d.is_empty(), b, c, d, e)
+        progress(status, "done", picked, 1, 1)
+        return 0u8
+    }
+    // Dateidialog: Windows lädt dafür den halben Explorer. In einem eigenen Prozess
+    // ist dieser Speicher danach wieder frei.
+    if kind == "dialog" {
+        let d = if args.len() > 5 { args[5].clone() } else { "" }
+        let e = if args.len() > 6 { args[6].clone() } else { "" }
+        let owner: u64 = try { std.num.parse_u64(a)? } catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        }
+        let picked = file_dialog(owner, !d.is_empty(), b, c, d, e)
+        progress(status, "done", picked, 1, 1)
+        return 0u8
+    }
+    progress(status, "running", "Starting", 0, 0)
+    try {
+        match kind {
+            "news" => { let _ = fetch_meta("https://launchercontent.mojang.com/news.json", "$root/meta/news.json")? }
+            "launch" => launch_instance(root, a, status)?,
+            "msa" => msa_login(root, status)?,
+            "content" => {
+                let inst = load_instance(root, a)?
+                install_project(root, inst, b, c, status)?
+            }
+            "modpack" => install_modpack(root, a, b, status)?,
+            "import" => { let _ = import_pack(root, a, "", status)? }
+            "export" => export_instance(root, a, b, c, status)?,
+            "copy" => {
+                let made = copy_instance(root, a, b)?
+                made.group = c.clone()
+                save_instance(root, made)?
+            }
+            _ => fail Oops { msg: "Unknown task $kind" },
+        }
+        progress(status, "done", "Done", 1, 1)
+        0u8
+    } catch {
+        Oops { msg } => {
+            progress(status, "error", msg, 0, 0)
+            1u8
+        }
+    }
+}

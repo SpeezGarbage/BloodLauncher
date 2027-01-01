@@ -1,0 +1,116 @@
+namespace bloodlauncher
+
+// Microsoft-Anmeldung (Device-Code-Verfahren) und Offline-Konten.
+
+const MS_BASE: str = "https://login.microsoftonline.com/consumers/oauth2/v2.0"
+
+/// Öffentliche Client ID des Mods "In-Game Account Switcher" (nicht unsere eigene).
+/// Gilt, solange in den Einstellungen keine eingetragen ist.
+const DEFAULT_CLIENT_ID: str = "54fd49e4-2103-4044-9603-2b028c814ec3"
+
+fn msa_client(root: str) -> str needs { std.sys.Fs } {
+    let own = load_settings(root).msa_client_id.trim().clone()
+    if own.is_empty() { DEFAULT_CLIENT_ID.clone() } else { own }
+}
+
+/// Dieselbe UUID, die Minecraft selbst für Offline-Spieler berechnet.
+pub fn offline_uuid(name: str) -> str {
+    let seed = std.bytes.of_str("OfflinePlayer:$name")
+    let d = std.crypto.md5(seed.view_of())
+    let bytes: Vec<u8> = []
+    for i in 0..16u64 {
+        let b = d[i]
+        if i == 6 { b = (b % 16u8) + 48u8 }
+        if i == 8 { b = (b % 64u8) + 128u8 }
+        bytes.push(b)
+    }
+    std.enc.hex_str(bytes.view_of())
+}
+
+pub fn add_offline(root: str, name: str) needs { std.sys.Fs } fails { Oops } {
+    if !owns_game(load_accounts(root)) {
+        fail Oops { msg: "Add a Microsoft account that owns Minecraft first" }
+    }
+    let n = name.trim().clone()
+    if n.len() < 3 || n.len() > 16 { fail Oops { msg: "The name needs 3 to 16 characters" } }
+    upsert_account(root, Account { kind: "offline", name: n.clone(), uuid: offline_uuid(n) })?
+}
+
+fn form(root: str, url: str, body: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let r = request(root, url, ["Content-Type: application/x-www-form-urlencoded"], body)?
+    parse_json(r.body)?
+}
+
+fn post_json(root: str, url: str, body: str) -> Reply needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    request(root, url, ["Content-Type: application/json", "Accept: application/json"], body)?
+}
+
+/// Xbox Live -> XSTS -> Minecraft-Token -> Profil.
+fn minecraft_account(root: str, ms_token: str, refresh: str) -> Account needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Oops } {
+    let xbl_body = "{\"Properties\":{\"AuthMethod\":\"RPS\",\"SiteName\":\"user.auth.xboxlive.com\",\"RpsTicket\":${jquote("d=$ms_token")}},\"RelyingParty\":\"http://auth.xboxlive.com\",\"TokenType\":\"JWT\"}"
+    let xbl = parse_json(post_json(root, "https://user.auth.xboxlive.com/user/authenticate", xbl_body)?.body)?
+    let xbl_token = jstr(xbl, "Token")
+    let xsts_body = "{\"Properties\":{\"SandboxId\":\"RETAIL\",\"UserTokens\":[${jquote(xbl_token)}]},\"RelyingParty\":\"rp://api.minecraftservices.com/\",\"TokenType\":\"JWT\"}"
+    let reply = post_json(root, "https://xsts.auth.xboxlive.com/xsts/authorize", xsts_body)?
+    if reply.code != 200 { fail Oops { msg: "Xbox sign-in refused (no Xbox profile, or a child account?)" } }
+    let xsts = parse_json(reply.body)?
+    let xsts_token = jstr(xsts, "Token")
+    let uhs = ""
+    if xsts.get_view("DisplayClaims") is .Some(c) {
+        if c.get_view("xui") is .Some(list) {
+            if list.at_view(0) is .Some(first) { uhs = jstr(first, "uhs") }
+        }
+    }
+    let login_body = "{\"identityToken\":${jquote("XBL3.0 x=$uhs;$xsts_token")}}"
+    let login = post_json(root, "https://api.minecraftservices.com/authentication/login_with_xbox", login_body)?
+    if login.code != 200 { fail Oops { msg: "Minecraft rejects this app (HTTP ${login.code}). The client ID has to be approved by Mojang." } }
+    let mc = parse_json(login.body)?
+    let token = jstr(mc, "access_token")
+    let profile = request(root, "https://api.minecraftservices.com/minecraft/profile", ["Authorization: Bearer $token"], "")?
+    if profile.code != 200 { fail Oops { msg: "This account does not own Minecraft" } }
+    let p = parse_json(profile.body)?
+    Account { kind: "msa", name: jstr(p, "name"), uuid: jstr(p, "id"), access_token: token.clone(), refresh_token: refresh.clone(), expires_at: now_seconds() + jnum(mc, "expires_in") }
+}
+
+pub fn msa_login(root: str, status: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Oops } {
+    let client = msa_client(root)
+    let scope = url_encode("XboxLive.signin offline_access")
+    let code = form(root, "$MS_BASE/devicecode", "client_id=${url_encode(client)}&scope=$scope")?
+    let device = jstr(code, "device_code")
+    if device.is_empty() { fail Oops { msg: "Microsoft: ${jstr(code, "error_description")}" } }
+    let user_code = jstr(code, "user_code")
+    let uri = jstr(code, "verification_uri")
+    progress(status, "running", "Enter code $user_code at $uri", 0, 0)
+    open_url(uri)
+    let interval = std.num.max(jnum(code, "interval"), 5)
+    let deadline = now_seconds() + jnum(code, "expires_in")
+    let grant = url_encode("urn:ietf:params:oauth:grant-type:device_code")
+    while now_seconds() < deadline {
+        std.time.sleep(std.time.seconds(interval.to_i64()))
+        let t = form(root, "$MS_BASE/token", "grant_type=$grant&client_id=${url_encode(client)}&device_code=${url_encode(device)}")?
+        let access = jstr(t, "access_token")
+        if !access.is_empty() {
+            let acc = minecraft_account(root, access, jstr(t, "refresh_token"))?
+            let name = acc.name.clone()
+            upsert_account(root, move acc)?
+            let s = load_settings(root)
+            s.selected_account = move name
+            save_settings(root, s)?
+            return
+        }
+        let err = jstr(t, "error")
+        if err != "authorization_pending" && err != "slow_down" { fail Oops { msg: "Sign-in aborted: $err" } }
+    }
+    fail Oops { msg: "The sign-in code expired" }
+}
+
+pub fn msa_refresh(root: str, acc: Account) -> Account needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Oops } {
+    let client = msa_client(root)
+    let scope = url_encode("XboxLive.signin offline_access")
+    let t = form(root, "$MS_BASE/token", "grant_type=refresh_token&client_id=${url_encode(client)}&scope=$scope&refresh_token=${url_encode(acc.refresh_token)}")?
+    let access = jstr(t, "access_token")
+    if access.is_empty() { fail Oops { msg: "Please sign in to Microsoft again" } }
+    let fresh = minecraft_account(root, access, jstr(t, "refresh_token"))?
+    upsert_account(root, fresh.clone())?
+    fresh
+}

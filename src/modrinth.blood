@@ -1,0 +1,119 @@
+namespace bloodlauncher
+
+// Suche und Installation über die offene Modrinth-API.
+
+const MODRINTH: str = "https://api.modrinth.com/v2"
+
+pub struct Hit {
+    pub id: str
+    pub title: str
+    pub author: str
+    pub description: str
+    pub downloads: u64
+}
+
+fn api(root: str, url: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let r = request(root, url, ["Accept: application/json"], "")?
+    if r.code != 200 { fail Oops { msg: "Modrinth answered with HTTP ${r.code}" } }
+    parse_json(r.body)?
+}
+
+/// `kind`: mod, resourcepack, shader, modpack oder datapack.
+pub fn search(root: str, kind: str, query: str, mc: str, loader: str) -> Vec<Hit> needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let facets = "[[\"project_type:$kind\"]"
+    if !mc.is_empty() { facets.push(",[\"versions:$mc\"]") }
+    if kind == "mod" && loader != "vanilla" {
+        if loader == "quilt" {
+            facets.push(",[\"categories:quilt\",\"categories:fabric\"]")
+        } else {
+            facets.push(",[\"categories:$loader\"]")
+        }
+    }
+    facets.push("]")
+    let v = api(root, "$MODRINTH/search?limit=20&query=${url_encode(query)}&facets=${url_encode(facets)}")?
+    let out: Vec<Hit> = []
+    if v.get_view("hits") is .Some(hits) {
+        for i in 0..hits.len() {
+            if hits.at_view(i) is .Some(h) {
+                out.push(Hit { id: jstr(h, "project_id"), title: jstr(h, "title"), author: jstr(h, "author"), description: jstr(h, "description"), downloads: jnum(h, "downloads") })
+            }
+        }
+    }
+    out
+}
+
+fn latest_version(root: str, project: str, mc: str, loader: str, kind: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let url = "$MODRINTH/project/${url_encode(project)}/version?"
+    if !mc.is_empty() { url.push("game_versions=${url_encode("[\"$mc\"]")}&") }
+    if kind == "mod" && loader != "vanilla" {
+        let list = if loader == "quilt" { "[\"quilt\",\"fabric\"]" } else { "[\"$loader\"]" }
+        url.push("loaders=${url_encode(list)}")
+    }
+    let v = api(root, url)?
+    let .Some(first) = v.at_view(0) else { fail Oops { msg: "No matching version for $mc $loader" } }
+    first.to_owned()
+}
+
+fn primary_file(version: std.json.Value, dir: str) -> Fetch fails { Oops } {
+    let .Some(files) = version.get_view("files") else { fail Oops { msg: "Version has no files" } }
+    let pick: u64 = 0
+    for i in 0..files.len() {
+        if files.at_view(i) is .Some(f) {
+            if jbool(f, "primary") { pick = i }
+        }
+    }
+    let .Some(f) = files.at_view(pick) else { fail Oops { msg: "Version has no files" } }
+    let name = jstr(f, "filename")
+    if !safe_rel(name) || name.contains("/") { fail Oops { msg: "Unsafe file name: $name" } }
+    let sha1 = ""
+    if f.get_view("hashes") is .Some(h) { sha1 = jstr(h, "sha1") }
+    Fetch { url: jstr(f, "url"), path: "$dir/$name", sha1: move sha1, size: jnum(f, "size") }
+}
+
+pub fn content_folder(kind: str) -> str {
+    match kind {
+        "resourcepack" => "resourcepacks",
+        "shader" => "shaderpacks",
+        "datapack" => "datapacks",
+        _ => "mods",
+    }
+}
+
+/// Installiert ein Projekt samt benötigter Abhängigkeiten in die Instanz.
+pub fn install_project(root: str, inst: Instance, kind: str, project: str, status: str) needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    if kind == "mod" && inst.loader == "vanilla" { fail Oops { msg: "Mods need a mod loader (Edit > Version)" } }
+    let dir = "${game_dir(root, inst.id)}/${content_folder(kind)}"
+    let todo: Vec<str> = [project.clone()]
+    let seen: Set<str> = Set.new()
+    while !todo.is_empty() {
+        let next = todo.pop() ?? ""
+        if next.is_empty() || !seen.insert(next.clone()) { continue }
+        progress(status, "running", "Installing from Modrinth", seen.len(), seen.len() + todo.len())
+        let version = latest_version(root, next, inst.mc, inst.loader, kind)?
+        let items: Vec<Fetch> = []
+        items.push(primary_file(version, dir)?)
+        fetch_all(root, items, "Downloading ${jstr(version, "name")}", status)?
+        if version.get_view("dependencies") is .Some(deps) {
+            for i in 0..deps.len() {
+                if deps.at_view(i) is .Some(d) {
+                    if jstr(d, "dependency_type") == "required" {
+                        let dep = jstr(d, "project_id")
+                        if !dep.is_empty() { todo.push(move dep) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn install_modpack(root: str, project: str, title: str, status: str) needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    progress(status, "running", "Downloading modpack $title", 0, 0)
+    let version = latest_version(root, project, "", "vanilla", "modpack")?
+    let file = primary_file(version, "$root/tmp")?
+    let path = file.path.clone()
+    let items: Vec<Fetch> = []
+    items.push(move file)
+    fetch_all(root, items, "Downloading modpack $title", status)?
+    let _ = import_pack(root, path, title, status)?
+    remove_file(path)
+}

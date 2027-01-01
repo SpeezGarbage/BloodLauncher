@@ -1,0 +1,884 @@
+namespace bloodlauncher
+
+// Zustand der Oberfläche und alle Aktionen.
+
+@derive(Copy, std.Eq)
+pub enum Page { Main, Add, Edit, Settings, Accounts, Delete, Group, Copy, About, Icon }
+
+/// Keine Zeile ausgewählt.
+pub const NO_ROW: u64 = 999999999
+
+pub struct Running {
+    pub status: str
+    pub kind: str
+    pub instance: str
+    pub title: str
+    pub job: Job
+}
+
+pub struct News {
+    pub title: str
+    pub url: str
+}
+
+pub struct App {
+    pub root: str
+    pub settings: Settings
+    pub instances: Vec<Instance>
+    pub accounts: Accounts
+    pub selected: str = ""
+    pub page: Page = Page.Main
+    pub menu: str = ""
+    pub notice: str = ""
+    pub notice_bad: bool = false
+    pub collapsed: Vec<str> = []
+    pub jobs: Vec<Running> = []
+    pub serial: u64 = 0
+    pub news: News
+    // Eingaben
+    pub name: str = ""
+    pub group: str = ""
+    pub filter: str = ""
+    pub query: str = ""
+    pub path: str = ""
+    pub ip: str = ""
+    pub server_name: str = ""
+    pub offline_name: str = ""
+    // Neue Instanz / Versionswahl
+    pub source: str = "vanilla"
+    pub versions: Vec<VersionRef> = []
+    pub snapshots: bool = false
+    pub mc: str = ""
+    pub loader: str = "vanilla"
+    pub loader_list: Vec<str> = []
+    pub hits: Vec<Hit> = []
+    // Bearbeiten
+    pub edit: Instance = Instance {}
+    pub tab: str = "version"
+    pub items: Vec<str> = []
+    pub servers: Vec<Server> = []
+    pub browse: bool = false
+    // Einstellungen (Entwurf)
+    pub draft: Settings = Settings {}
+    pub f_min: str = ""
+    pub f_max: str = ""
+    pub f_width: str = ""
+    pub f_height: str = ""
+    pub f_mem: str = ""
+    pub javas: Vec<str> = []
+    // Listen
+    /// Ausgewählte Zeile im offenen Dialog
+    pub row: u64 = NO_ROW
+    /// "Delete" wurde einmal angeklickt
+    pub confirm: bool = false
+    pub releases: bool = true
+    pub betas: bool = false
+    pub alphas: bool = false
+    // Fenster
+    pub scroll: i64 = 0
+    pub main_scroll: i64 = 0
+    /// Name des Eingabefelds, in das getippt wird
+    pub focus: str = ""
+    pub quit: bool = false
+    pub hwnd: u64 = 0u64
+}
+
+pub enum Msg {
+    Go(Page),
+    Menu(str),
+    Select(str),
+    Fold(str),
+    Field { which: str, value: str },
+    Launch,
+    Kill,
+    Edit,
+    OpenFolder(str),
+    ExportAs(str),
+    Delete,
+    Shortcut,
+    SaveGroup,
+    DoCopy,
+    Update,
+    MoreNews,
+    ToggleCat,
+    Tick,
+    Source(str),
+    Filter(str),
+    PickVersion(str),
+    PickLoader(str),
+    PickLoaderVersion(str),
+    Create,
+    Search,
+    Install(u64),
+    Browse,
+    Import,
+    Tab(str),
+    ShowBrowse,
+    ToggleItem(u64),
+    DeleteItem(u64),
+    OpenItem(u64),
+    BackupItem(u64),
+    AddFile,
+    Reload,
+    AddServer,
+    RemoveServer(u64),
+    JoinServer(u64),
+    PickIcon(str),
+    ToggleSetting(str),
+    PickJava(str),
+    SaveSettings,
+    SelectAccount(str),
+    RemoveAccount(str),
+    Login,
+    AddOffline,
+    Url(str),
+    Dismiss,
+    Cancel(u64),
+    Focus(str),
+    ChangeIcon,
+    ClearMeta,
+    Close,
+    CloseEdit,
+    LaunchEdit,
+    KillEdit,
+    ApplyVersion,
+    CancelVersion,
+    RemoveLoader,
+    Row(u64),
+    AskDelete,
+    CopyLog,
+    SortBy(bool),
+}
+
+pub fn App.new(root: str) -> App needs { std.sys.Fs } {
+    let settings = load_settings(root)
+    let app = App { root: root.clone(), settings: move settings, instances: [], accounts: load_accounts(root), news: load_news(root) }
+    reload(mut app)
+    app
+}
+
+pub fn load_news(root: str) -> News needs { std.sys.Fs } {
+    let fallback = News { title: "Blood Launcher $VERSION", url: "https://www.minecraft.net/articles" }
+    try {
+        let v = parse_json(read_text("$root/meta/news.json")?)?
+        if v.get_view("entries") is .Some(list) {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(e) {
+                    if jstr(e, "category").contains("Java") {
+                        return News { title: jstr(e, "title"), url: jstr(e, "readMoreLink") }
+                    }
+                }
+            }
+        }
+        fallback
+    } catch {
+        Oops { .. } => News { title: "Blood Launcher $VERSION", url: "https://www.minecraft.net/articles" },
+    }
+}
+
+pub fn reload(mut s: App) needs { std.sys.Fs } {
+    s.instances = load_instances(s.root)
+    if s.settings.sort_by_playtime {
+        s.instances.sort_by_key { i => 1000000000000u64 - i.playtime }
+    }
+    s.accounts = load_accounts(s.root)
+    let found = false
+    for i in s.instances {
+        if i.id == s.selected { found = true }
+    }
+    if !found {
+        s.selected = if s.instances.is_empty() { "" } else { s.instances[0].id.clone() }
+    }
+}
+
+pub fn selected_instance(s: App) -> Option<u64> {
+    for i in 0..s.instances.len() {
+        if s.instances[i].id == s.selected { return .Some(i) }
+    }
+    .None
+}
+
+pub fn running_for(s: App, id: str) -> Option<u64> {
+    for i in 0..s.jobs.len() {
+        if s.jobs[i].kind == "launch" && s.jobs[i].instance == id { return .Some(i) }
+    }
+    .None
+}
+
+fn say(mut s: App, text: str) {
+    s.notice = text.clone()
+    s.notice_bad = false
+}
+
+fn complain(mut s: App, text: str) {
+    s.notice = text.clone()
+    s.notice_bad = true
+}
+
+/// Startet eine Hintergrundaufgabe als eigenen Prozess.
+pub fn start_job(mut s: App, kind: str, args: Vec<str>, instance: str, title: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Oops } {
+    let exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => fail Oops { msg: "Cannot find the launcher's own path" } }
+    s.serial += 1
+    let stem = "${s.root}/jobs/${now_seconds()}-${std.sys.Process.pid()}-${s.serial}"
+    let status = "$stem.json"
+    write_file(status, std.json.encode(Job { text: title.clone() }))?
+    let argv: Vec<str> = ["--worker", status.clone(), kind.clone()]
+    for a in args { argv.push(a.clone()) }
+    let pid = start_detached(exe, argv, "$stem.log")?
+    s.jobs.push(Running { status: move status, kind: kind.clone(), instance: instance.clone(), title: title.clone(), job: Job { text: title.clone(), pid } })
+}
+
+fn read_job(path: str) -> Option<Job> needs { std.sys.Fs } {
+    try {
+        let j = std.json.decode<Job>(read_text(path)?)?
+        Option.Some(move j)
+    } catch {
+        Oops { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn load_tab(mut s: App) needs { std.sys.Fs } {
+    s.items = []
+    s.servers = []
+    let id = s.edit.id.clone()
+    if s.tab == "mods" || s.tab == "resourcepacks" || s.tab == "shaderpacks" || s.tab == "saves" || s.tab == "screenshots" {
+        s.items = content_list(s.root, id, s.tab)
+    } else if s.tab == "log" {
+        s.items = log_tail(s.root, id, 150)
+    } else if s.tab == "servers" {
+        try { s.servers = read_servers("${game_dir(s.root, id)}/servers.dat")? } catch { Oops { msg } => complain(mut s, msg) }
+    }
+}
+
+fn tick(mut s: App) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let answers: Vec<Running> = []
+    let keep: Vec<Running> = []
+    let changed = false
+    let old = std.mem.replace(mut s.jobs, [])
+    for r in move old {
+        let was = r.job.state.clone()
+        if read_job(r.status) is .Some(j) {
+            let known = r.job.pid
+            r.job = j.clone()
+            if r.job.pid == 0 { r.job.pid = known }
+        }
+        if r.kind == "dialog" && r.job.state == "done" {
+            remove_file(r.status)
+            answers.push(move r)
+        } else if r.job.state == "done" {
+            changed = true
+            if r.kind == "news" { s.news = load_news(s.root) } else if r.kind != "launch" { say(mut s, "${r.title}: done") }
+            remove_file(r.status)
+        } else if r.job.state == "error" {
+            changed = true
+            if r.kind != "news" { complain(mut s, "${r.title}: ${r.job.text}") }
+            remove_file(r.status)
+        } else {
+            if r.job.state == "playing" && was != "playing" && s.settings.close_on_launch { s.quit = true }
+            keep.push(move r)
+        }
+    }
+    s.jobs = move keep
+    // Erst jetzt, weil daraus neue Aufgaben entstehen können.
+    for r in answers {
+        try { picked_file(mut s, r.title, r.instance, r.job.text)? } catch { Oops { msg } => complain(mut s, msg) }
+    }
+    if changed {
+        reload(mut s)
+        if s.page == Page.Edit { load_tab(mut s) }
+    } else if s.page == Page.Edit && s.tab == "log" {
+        load_tab(mut s)
+    }
+}
+
+fn load_versions(mut s: App) needs { std.sys.Fs, std.sys.Process } {
+    if !s.versions.is_empty() { return }
+    try { s.versions = version_list(s.root, false)? } catch { Oops { msg } => complain(mut s, msg) }
+    if s.mc.is_empty() {
+        for v in s.versions {
+            if v.kind == "release" {
+                s.mc = v.id.clone()
+                break
+            }
+        }
+    }
+}
+
+fn fill_settings(mut s: App) needs { std.sys.Fs } {
+    s.draft = load_settings(s.root)
+    s.f_min = "${s.draft.min_mem}"
+    s.f_max = "${s.draft.max_mem}"
+    s.f_width = "${s.draft.width}"
+    s.f_height = "${s.draft.height}"
+    s.javas = detect_java(s.root)
+}
+
+fn number_or(text: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(text.trim())? } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+/// Öffnet den Windows-Dateidialog in einem Hilfsprozess. `purpose` sagt, was danach passiert.
+/// Mit `suggestion` wird es ein Speichern-Dialog.
+fn ask_file(mut s: App, purpose: str, instance: str, title: str, filter: str, suggestion: str, extension: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Oops } {
+    for r in s.jobs {
+        if r.kind == "dialog" { return }
+    }
+    start_job(mut s, "dialog", ["${s.hwnd}", title.clone(), filter.clone(), suggestion.clone(), extension.clone()], instance, purpose)?
+}
+
+fn patterns(extensions: Vec<str>) -> str {
+    let out = ""
+    for e in extensions {
+        if !out.is_empty() { out.push(";") }
+        out.push("*.$e")
+    }
+    "Files|$out"
+}
+
+/// Ergebnis eines Dateidialogs. `purpose` ist "import", "add:<Reiter>" oder "export:<Format>".
+fn picked_file(mut s: App, purpose: str, instance: str, path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Oops } {
+    if path.is_empty() { return }
+    if purpose == "import" {
+        s.path = path.clone()
+        return
+    }
+    let parts: Vec<str> = []
+    for part in purpose.split(":") { parts.push(part.clone()) }
+    if parts.len() < 2 { return }
+    if parts[0] == "add" {
+        add_content(s.root, instance, parts[1], path)?
+        if s.page == Page.Edit { load_tab(mut s) }
+    } else {
+        start_job(mut s, "export", [instance.clone(), parts[1].clone(), path.clone()], instance, "Export")?
+    }
+}
+
+fn set_field(mut s: App, which: str, move value: str) {
+    match which {
+        "name" => s.name = move value,
+        "group" => s.group = move value,
+        "filter" => s.filter = move value,
+        "query" => s.query = move value,
+        "path" => s.path = move value,
+        "ip" => s.ip = move value,
+        "server_name" => s.server_name = move value,
+        "offline" => s.offline_name = move value,
+        "min" => s.f_min = move value,
+        "max" => s.f_max = move value,
+        "width" => s.f_width = move value,
+        "height" => s.f_height = move value,
+        "java" => s.draft.java_path = move value,
+        "jvm" => s.draft.jvm_args = move value,
+        "client" => s.draft.msa_client_id = move value,
+        "e_name" => s.edit.name = move value,
+        "e_group" => s.edit.group = move value,
+        "e_java" => s.edit.java_path = move value,
+        "e_mem" => s.f_mem = move value,
+        "e_jvm" => s.edit.jvm_args = move value,
+        "e_server" => s.edit.server = move value,
+        "e_notes" => s.edit.notes = move value,
+        _ => {}
+    }
+}
+
+/// Noch nicht bestätigte Versionswahl verwerfen (gespeicherten Stand zurückholen).
+fn restore_version(mut s: App) needs { std.sys.Fs } {
+    if !(s.tab == "version" && s.browse) { return }
+    try {
+        let saved = load_instance(s.root, s.edit.id)?
+        s.edit.mc = saved.mc.clone()
+        s.edit.loader = saved.loader.clone()
+        s.edit.loader_version = saved.loader_version.clone()
+    } catch { Oops { msg } => complain(mut s, msg) }
+    s.loader_list = []
+    s.browse = false
+}
+
+/// Bevor das Edit-Fenster verschwindet: Änderungen sichern.
+fn leave_edit(mut s: App) needs { std.sys.Fs } {
+    if s.page != Page.Edit { return }
+    restore_version(mut s)
+    try { save_edit(mut s)? } catch { Oops { msg } => complain(mut s, msg) }
+}
+
+pub fn open_page(mut s: App, page: Page) needs { std.sys.Fs, std.sys.Process } {
+    leave_edit(mut s)
+    s.menu = ""
+    s.notice = ""
+    s.page = page
+    s.row = NO_ROW
+    // Die Konten sind bei Prism eine Seite der Einstellungen.
+    if page == Page.Accounts {
+        fill_settings(mut s)
+        s.page = Page.Settings
+        s.tab = "accounts"
+    }
+    match page {
+        .Add => {
+            s.name = ""
+            s.group = ""
+            s.filter = ""
+            s.query = ""
+            s.path = ""
+            s.hits = []
+            s.source = "vanilla"
+            s.loader = "vanilla"
+            s.mc = ""
+            load_versions(mut s)
+        }
+        .Settings => {
+            fill_settings(mut s)
+            s.tab = "launcher"
+        }
+        .Group => {
+            if selected_instance(s) is .Some(i) { s.group = s.instances[i].group.clone() }
+        }
+        .Copy => {
+            if selected_instance(s) is .Some(i) {
+                s.name = "${s.instances[i].name} (copy)"
+                s.group = s.instances[i].group.clone()
+            }
+        }
+        .About => s.tab = "about",
+        _ => {}
+    }
+}
+
+pub fn open_edit(mut s: App) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(i) = selected_instance(s) else { return }
+    leave_edit(mut s)
+    let .Some(j) = selected_instance(s) else { return }
+    s.edit = s.instances[j].clone()
+    s.f_mem = if s.edit.max_mem == 0 { "" } else { "${s.edit.max_mem}" }
+    s.tab = "version"
+    s.page = Page.Edit
+    s.menu = ""
+    s.filter = ""
+    s.loader_list = []
+    s.browse = false
+    load_versions(mut s)
+    load_tab(mut s)
+}
+
+fn browse_kind(tab: str) -> str {
+    match tab {
+        "resourcepacks" => "resourcepack",
+        "shaderpacks" => "shader",
+        _ => "mod",
+    }
+}
+
+fn save_edit(mut s: App) needs { std.sys.Fs } fails { Oops } {
+    if s.edit.name.trim().is_empty() { fail Oops { msg: "The name must not be empty" } }
+    // Spielzeit aus der Datei behalten, falls sie sich inzwischen geändert hat.
+    let fresh = load_instance(s.root, s.edit.id)?
+    s.edit.playtime = fresh.playtime
+    s.edit.last_played = fresh.last_played.clone()
+    s.edit.last_session = fresh.last_session
+    s.edit.max_mem = number_or(s.f_mem, 0)
+    save_instance(s.root, s.edit)?
+    reload(mut s)
+}
+
+fn act(mut s: App, move msg: Msg) needs { Win, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Oops } {
+    match move msg {
+        .Go(page) => open_page(mut s, page),
+        .Menu(name) => s.menu = if s.menu == name { "" } else { name.clone() },
+        .Select(id) => {
+            s.selected = id.clone()
+            s.menu = ""
+        }
+        .Fold(group) => {
+            if s.collapsed.contains(group) {
+                let kept: Vec<str> = []
+                for g in s.collapsed {
+                    if g != group { kept.push(g.clone()) }
+                }
+                s.collapsed = move kept
+            } else {
+                s.collapsed.push(group.clone())
+            }
+        }
+        .Field { which, value } => set_field(mut s, which, value.clone()),
+        .LaunchEdit => {
+            s.selected = s.edit.id.clone()
+            save_edit(mut s)?
+            act(mut s, Msg.Launch)?
+        }
+        .KillEdit => {
+            s.selected = s.edit.id.clone()
+            act(mut s, Msg.Kill)?
+        }
+        .Launch => {
+            s.menu = ""
+            let .Some(i) = selected_instance(s) else { return }
+            let id = s.instances[i].id.clone()
+            let name = s.instances[i].name.clone()
+            if running_for(s, id) is .Some(_) { return }
+            start_job(mut s, "launch", [id.clone()], id, name)?
+            if !owns_game(s.accounts) { say(mut s, "Without a Microsoft account Minecraft starts in demo mode") }
+            if s.settings.show_console {
+                if !(s.page == Page.Edit && s.edit.id == id) { open_edit(mut s) }
+                s.tab = "log"
+                s.browse = false
+                load_tab(mut s)
+            }
+        }
+        .Kill => {
+            if running_for(s, s.selected) is .Some(j) {
+                // Während des Spiels ist das die Java-PID, vorher die des Hintergrundprozesses.
+                let state = s.jobs[j].job.state.clone()
+                let pid = s.jobs[j].job.pid
+                let status = s.jobs[j].status.clone()
+                if read_job(status) is .Some(job) {
+                    state = job.state.clone()
+                    if job.pid > 0 { pid = job.pid }
+                }
+                // Der Hintergrundprozess wartet weiter, bucht die Spielzeit und meldet dann "done".
+                if state == "playing" { write_file("$status.kill", "")? }
+                if pid > 0 { let _ = run_program("taskkill.exe", ["/T", "/F", "/PID", "$pid"])? }
+                if !(state == "playing") {
+                    let old = std.mem.replace(mut s.jobs, [])
+                    let keep: Vec<Running> = []
+                    for r in move old {
+                        if !(r.kind == "launch" && r.instance == s.selected) { keep.push(move r) }
+                    }
+                    s.jobs = move keep
+                    remove_file(status)
+                }
+                say(mut s, "Game stopped")
+            }
+        }
+        .Edit => open_edit(mut s),
+        .OpenFolder(which) => {
+            s.menu = ""
+            let path = match which {
+                "instance" => game_dir(s.root, s.selected),
+                "idata" => "${s.root}/instances/${s.selected}",
+                "mods" => content_dir(s.root, s.selected, "mods"),
+                "config" => content_dir(s.root, s.selected, "config"),
+                "screenshots" => content_dir(s.root, s.selected, "screenshots"),
+                "edit" => if s.tab == "mods" || s.tab == "resourcepacks" || s.tab == "shaderpacks" || s.tab == "saves" || s.tab == "screenshots" { content_dir(s.root, s.edit.id, s.tab) } else { game_dir(s.root, s.edit.id) },
+                "instances" => "${s.root}/instances",
+                "java" => "${s.root}/java",
+                "logs" => "${s.root}/logs",
+                _ => s.root.clone(),
+            }
+            open_in_explorer(path)
+        }
+        .ExportAs(format) => {
+            s.menu = ""
+            let .Some(i) = selected_instance(s) else { return }
+            let id = s.instances[i].id.clone()
+            let name = s.instances[i].name.clone()
+            ask_file(mut s, "export:$format", id, "Export $name", "*.$format|*.$format", "${slug(name)}.$format", format)?
+        }
+        .Delete => {
+            if running_for(s, s.selected) is .Some(_) { fail Oops { msg: "Stop the game first" } }
+            delete_instance(s.root, s.selected)?
+            s.page = Page.Main
+            reload(mut s)
+        }
+        .Shortcut => {
+            let .Some(i) = selected_instance(s) else { return }
+            let text = desktop_shortcut(s.root, s.instances[i])?
+            say(mut s, text)
+        }
+        .SaveGroup => {
+            let inst = load_instance(s.root, s.selected)?
+            inst.group = s.group.trim().clone()
+            save_instance(s.root, inst)?
+            s.page = Page.Main
+            reload(mut s)
+        }
+        .DoCopy => {
+            if s.name.trim().is_empty() { fail Oops { msg: "Please enter a name" } }
+            start_job(mut s, "copy", [s.selected.clone(), s.name.clone(), s.group.trim().clone()], s.selected.clone(), "Copy ${s.name}")?
+            s.page = Page.Main
+        }
+        .Update => {
+            s.menu = ""
+            s.versions = version_list(s.root, true)?
+            start_job(mut s, "news", [], "", "News")?
+            say(mut s, "Version lists refreshed. Blood Launcher itself has no update server.")
+        }
+        .MoreNews => open_url(s.news.url),
+        .ToggleCat => {
+            s.settings.cat = !s.settings.cat
+            save_settings(s.root, s.settings)?
+        }
+        .Tick => tick(mut s),
+        .Source(source) => {
+            s.source = source.clone()
+            s.hits = []
+            s.query = ""
+        }
+        .Filter(kind) => {
+            if kind == "release" { s.releases = !s.releases }
+            else if kind == "snapshot" { s.snapshots = !s.snapshots }
+            else if kind == "old_beta" { s.betas = !s.betas }
+            else { s.alphas = !s.alphas }
+            s.scroll = 0
+        }
+        .PickVersion(id) => {
+            if s.page == Page.Edit {
+                s.edit.mc = id.clone()
+                s.edit.loader_version = ""
+                s.loader_list = []
+            } else {
+                s.mc = id.clone()
+            }
+        }
+        .PickLoader(loader) => {
+            if s.page == Page.Edit {
+                s.edit.loader = loader.clone()
+                s.edit.loader_version = ""
+                s.loader_list = if loader == "vanilla" { [] } else { loader_versions(s.root, loader, s.edit.mc)? }
+                if !(loader == "vanilla") && s.loader_list.is_empty() { complain(mut s, "No $loader for ${s.edit.mc}") }
+            } else {
+                s.loader = loader.clone()
+            }
+        }
+        .PickLoaderVersion(v) => s.edit.loader_version = v.clone(),
+        .Create => {
+            let name = if s.name.trim().is_empty() {
+                if s.loader == "vanilla" { s.mc.clone() } else { "${s.mc} ${s.loader}" }
+            } else {
+                s.name.trim().clone()
+            }
+            let inst = create_instance(s.root, name, s.mc, s.loader, s.group.trim())?
+            s.selected = inst.id.clone()
+            s.page = Page.Main
+            reload(mut s)
+        }
+        .Search => {
+            let kind = if s.page == Page.Edit { browse_kind(s.tab) } else { "modpack" }
+            let mc = if s.page == Page.Edit { s.edit.mc.clone() } else { "" }
+            let loader = if s.page == Page.Edit { s.edit.loader.clone() } else { "vanilla" }
+            s.hits = search(s.root, kind, s.query, mc, loader)?
+            if s.hits.is_empty() { say(mut s, "No results") }
+        }
+        .Install(i) => {
+            if i >= s.hits.len() { return }
+            let id = s.hits[i].id.clone()
+            let title = s.hits[i].title.clone()
+            if s.page == Page.Edit {
+                start_job(mut s, "content", [s.edit.id.clone(), browse_kind(s.tab), move id], s.edit.id.clone(), title)?
+                say(mut s, "Installing ...")
+            } else {
+                start_job(mut s, "modpack", [move id, title.clone()], "", title)?
+                s.page = Page.Main
+            }
+        }
+        .Browse => {
+            ask_file(mut s, "import", "", "Choose a modpack", patterns(["zip", "mrpack"]), "", "")?
+        }
+        .Import => {
+            let path = s.path.trim().clone().replace("\\", "/").replace("\"", "")
+            if !exists(path) { fail Oops { msg: "File not found" } }
+            start_job(mut s, "import", [move path], "", "Import")?
+            s.page = Page.Main
+        }
+        .Tab(tab) => {
+            restore_version(mut s)
+            s.tab = tab.clone()
+            s.browse = false
+            s.hits = []
+            s.query = ""
+            s.notice = ""
+            load_tab(mut s)
+        }
+        .ShowBrowse => {
+            s.browse = !s.browse
+            s.hits = []
+            s.query = ""
+            s.filter = ""
+            s.scroll = 0
+            if s.browse && s.tab == "version" && s.edit.loader != "vanilla" && s.loader_list.is_empty() {
+                s.loader_list = loader_versions(s.root, s.edit.loader, s.edit.mc)?
+            }
+        }
+        .ToggleItem(i) => {
+            if i < s.items.len() { toggle_mod(s.root, s.edit.id, s.items[i])? }
+            load_tab(mut s)
+        }
+        .DeleteItem(i) => {
+            s.confirm = false
+            if i < s.items.len() { delete_content(s.root, s.edit.id, s.tab, s.items[i])? }
+            s.row = NO_ROW
+            load_tab(mut s)
+        }
+        .OpenItem(i) => {
+            if i < s.items.len() { open_in_explorer_file("${content_dir(s.root, s.edit.id, s.tab)}/${s.items[i]}") }
+        }
+        .BackupItem(i) => {
+            if i < s.items.len() { backup_world(s.root, s.edit.id, s.items[i])? }
+            load_tab(mut s)
+        }
+        .AddFile => {
+            let exts: Vec<str> = if s.tab == "mods" { ["jar"] } else { ["zip"] }
+            ask_file(mut s, "add:${s.tab}", s.edit.id.clone(), "Add file", patterns(exts), "", "")?
+        }
+        .Reload => load_tab(mut s),
+        .AddServer => {
+            add_server("${game_dir(s.root, s.edit.id)}/servers.dat", s.server_name, s.ip)?
+            s.server_name = ""
+            s.ip = ""
+            load_tab(mut s)
+        }
+        .RemoveServer(i) => {
+            remove_server("${game_dir(s.root, s.edit.id)}/servers.dat", i)?
+            s.row = NO_ROW
+            load_tab(mut s)
+        }
+        .JoinServer(i) => {
+            if i < s.servers.len() {
+                s.edit.server = s.servers[i].ip.clone()
+                save_edit(mut s)?
+                say(mut s, "Will join ${s.edit.server} on launch")
+            }
+        }
+        .ChangeIcon => {
+            leave_edit(mut s)
+            s.page = Page.Main
+            let .Some(i) = selected_instance(s) else { return }
+            s.edit = s.instances[i].clone()
+            open_page(mut s, Page.Icon)
+        }
+        .PickIcon(icon) => {
+            let inst = load_instance(s.root, s.edit.id)?
+            inst.icon = icon.clone()
+            save_instance(s.root, inst)?
+            s.page = Page.Main
+            reload(mut s)
+        }
+        .Close => {
+            s.page = Page.Main
+            s.focus = ""
+        }
+        .CloseEdit => {
+            restore_version(mut s)
+            save_edit(mut s)?
+            s.page = Page.Main
+            s.focus = ""
+        }
+        .ApplyVersion => {
+            save_edit(mut s)?
+            s.browse = false
+        }
+        .CancelVersion => restore_version(mut s),
+        .RemoveLoader => {
+            s.edit.loader = "vanilla"
+            s.edit.loader_version = ""
+            s.loader_list = []
+            save_edit(mut s)?
+        }
+        .Row(i) => {
+            s.row = i
+            s.confirm = false
+        }
+        .AskDelete => s.confirm = true,
+        .CopyLog => {
+            let text = ""
+            for line in s.items {
+                text.push(line)
+                text.push("\r\n")
+            }
+            set_clipboard_text(s.hwnd, text)
+        }
+        .SortBy(playtime) => s.draft.sort_by_playtime = playtime,
+        .ClearMeta => {
+            s.menu = ""
+            remove_file("${s.root}/meta/version_manifest.json")
+            s.versions = []
+            say(mut s, "Metadata cache cleared")
+        }
+        .ToggleSetting(which) => {
+            match which {
+                "cat" => s.draft.cat = !s.draft.cat,
+                "close" => s.draft.close_on_launch = !s.draft.close_on_launch,
+                "console" => s.draft.show_console = !s.draft.show_console,
+                _ => {}
+            }
+        }
+        .PickJava(path) => s.draft.java_path = path.clone(),
+        .SaveSettings => {
+            s.draft.min_mem = number_or(s.f_min, 512)
+            s.draft.max_mem = std.num.max(number_or(s.f_max, 4096), 512)
+            s.draft.width = number_or(s.f_width, 854)
+            s.draft.height = number_or(s.f_height, 480)
+            s.draft.selected_account = s.settings.selected_account.clone()
+            save_settings(s.root, s.draft)?
+            s.settings = s.draft.clone()
+            s.page = Page.Main
+            reload(mut s)
+        }
+        .SelectAccount(name) => {
+            s.settings.selected_account = name.clone()
+            save_settings(s.root, s.settings)?
+            s.menu = ""
+        }
+        .RemoveAccount(name) => {
+            let kept: Vec<Account> = []
+            for a in s.accounts.list {
+                if a.name != name { kept.push(a.clone()) }
+            }
+            save_accounts(s.root, Accounts { list: move kept })?
+            reload(mut s)
+        }
+        .Login => {
+            start_job(mut s, "msa", [], "", "Microsoft sign-in")?
+        }
+        .AddOffline => {
+            add_offline(s.root, s.offline_name)?
+            s.settings.selected_account = s.offline_name.trim().clone()
+            save_settings(s.root, s.settings)?
+            s.offline_name = ""
+            reload(mut s)
+        }
+        .Url(url) => {
+            s.menu = ""
+            open_url(url)
+        }
+        .Dismiss => s.notice = "",
+        .Focus(which) => s.focus = which.clone(),
+        .Cancel(i) => {
+            if i < s.jobs.len() {
+                let pid = s.jobs[i].job.pid
+                if pid > 0 { let _ = run_program("taskkill.exe", ["/T", "/F", "/PID", "$pid"])? }
+                let old = std.mem.replace(mut s.jobs, [])
+                let keep: Vec<Running> = []
+                let n: u64 = 0
+                for r in move old {
+                    if n != i { keep.push(move r) }
+                    n += 1
+                }
+                s.jobs = move keep
+            }
+        }
+    }
+}
+
+fn open_in_explorer_file(path: str) needs { std.sys.Process } {
+    try {
+        let _ = start_detached("explorer.exe", [path.replace("/", "\\")], "")?
+    } catch { Oops { .. } => {} }
+}
+
+pub fn update(mut s: App, move msg: Msg) needs { Win, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let page = s.page
+    let tab = s.tab.clone()
+    let source = s.source.clone()
+    try { act(mut s, move msg)? } catch { Oops { msg } => complain(mut s, msg) }
+    // Neue Ansicht beginnt oben; das Log beginnt unten.
+    if s.page != page || s.tab != tab || s.source != source {
+        s.scroll = if s.page == Page.Edit && s.tab == "log" { 1000000 } else { 0 }
+        s.row = NO_ROW
+        s.confirm = false
+        s.focus = ""
+    }
+}

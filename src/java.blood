@@ -1,0 +1,66 @@
+namespace bloodlauncher
+
+// Java finden oder Mojangs passende Laufzeit herunterladen.
+
+const RUNTIMES: str = "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json"
+
+pub fn detect_java(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let bases: Vec<str> = [
+        "$root/java",
+        "C:/Program Files/Java",
+        "C:/Program Files/Eclipse Adoptium",
+        "C:/Program Files/Microsoft",
+        "C:/Program Files/Zulu",
+        "C:/Program Files/BellSoft",
+    ]
+    for base in bases {
+        for name in list_names(base, true) {
+            let exe = "$base/$name/bin/javaw.exe"
+            if exists(exe) { found.push(move exe) }
+        }
+    }
+    found
+}
+
+/// Pfad zu javaw.exe für eine Mojang-Laufzeit ("java-runtime-delta", "jre-legacy", ...).
+pub fn ensure_java(root: str, component: str, status: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let dir = "$root/java/$component"
+    let exe = "$dir/bin/javaw.exe"
+    if exists(exe) && exists("$dir/.complete") { return exe }
+    progress(status, "running", "Looking for Java ($component)", 0, 0)
+    let all = fetch_meta(RUNTIMES, "$root/meta/java_all.json")?
+    let url = ""
+    if all.get_view("windows-x64") is .Some(os) {
+        if os.get_view(component) is .Some(list) {
+            if list.at_view(0) is .Some(entry) {
+                if entry.get_view("manifest") is .Some(m) { url = jstr(m, "url") }
+            }
+        }
+    }
+    if url.is_empty() { fail Oops { msg: "Mojang offers no runtime $component" } }
+    let manifest = fetch_meta(url, "$root/meta/java_$component.json")?
+    let items: Vec<Fetch> = []
+    if manifest.get_view("files") is .Some(files) {
+        match files {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let rel = keys[i].clone()
+                    if !safe_rel(rel) { continue }
+                    if jstr(values[i], "type") == "file" {
+                        if values[i].get_view("downloads") is .Some(d) {
+                            if d.get_view("raw") is .Some(raw) {
+                                items.push(Fetch { url: jstr(raw, "url"), path: "$dir/$rel", sha1: jstr(raw, "sha1"), size: jnum(raw, "size") })
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if items.is_empty() { fail Oops { msg: "Empty Java manifest" } }
+    fetch_all(root, items, "Downloading Java ($component)", status)?
+    write_file("$dir/.complete", "ok")?
+    exe
+}

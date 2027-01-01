@@ -1,0 +1,133 @@
+namespace bloodlauncher
+
+// Inhalte einer Instanz: Mods, Packs, Welten, Screenshots, Serverliste, Log, Verknüpfung.
+
+pub fn content_dir(root: str, id: str, folder: str) -> str { "${game_dir(root, id)}/$folder" }
+
+/// Einträge eines Inhaltsordners. Welten sind Ordner, der Rest Dateien (Packs auch Ordner).
+pub fn content_list(root: str, id: str, folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = content_dir(root, id, folder)
+    if folder == "saves" { return list_names(dir, true) }
+    let out = list_names(dir, false)
+    if folder == "resourcepacks" || folder == "shaderpacks" {
+        for d in list_names(dir, true) { out.push(d.clone()) }
+    }
+    out
+}
+
+/// Schaltet einen Mod über die Endung ".disabled" um (wie Prism).
+pub fn toggle_mod(root: str, id: str, name: str) needs { std.sys.Fs } fails { Oops } {
+    let path = "${content_dir(root, id, "mods")}/$name"
+    if name.ends_with(".disabled") {
+        rename(path, path[0..path.len() - 9].clone())?
+    } else {
+        rename(path, "$path.disabled")?
+    }
+}
+
+pub fn delete_content(root: str, id: str, folder: str, name: str) needs { std.sys.Fs } fails { Oops } {
+    if !safe_rel(name) || name.contains("/") || name == "." { fail Oops { msg: "Invalid name" } }
+    let path = "${content_dir(root, id, folder)}/$name"
+    let is_dir = try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+    if is_dir { remove_dir(path)? } else { remove_file(path) }
+}
+
+pub fn add_content(root: str, id: str, folder: str, source: str) needs { std.sys.Fs } fails { Oops } {
+    let src = source.replace("\\", "/")
+    let name = std.path.file_name(src) ?? ""
+    if name.is_empty() { fail Oops { msg: "No file selected" } }
+    let data = read_bytes(src)?
+    write_bytes("${content_dir(root, id, folder)}/$name", move data)?
+}
+
+pub fn backup_world(root: str, id: str, name: str) needs { std.sys.Fs } fails { Oops } {
+    let saves = content_dir(root, id, "saves")
+    let n: u64 = 1
+    while exists("$saves/${name}_copy$n") { n += 1 }
+    copy_tree("$saves/$name", "$saves/${name}_copy$n")?
+}
+
+/// Die letzten `count` Zeilen des Startprotokolls.
+/// Wert eines XML-Attributs in einer Zeile.
+fn attribute(line: str, name: str) -> str {
+    let value = ""
+    let i: u64 = 0
+    for part in line.split(" $name=\"") {
+        if i == 1 {
+            for piece in part.split("\"") {
+                value = piece.clone()
+                break
+            }
+        }
+        i += 1
+    }
+    value
+}
+
+/// Mojangs Log-Einstellung schreibt XML. Für die Anzeige daraus wieder normale Zeilen machen.
+pub fn plain_log(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let head = ""
+    let inside = false
+    for line in text.lines() {
+        let trimmed = line.trim().clone()
+        let body = ""
+        if inside {
+            body = line.clone()
+        } else if trimmed.contains("<![CDATA[") {
+            let i: u64 = 0
+            for part in trimmed.split("<![CDATA[") {
+                if i == 1 { body = part.clone() }
+                i += 1
+            }
+            inside = true
+        } else if trimmed.starts_with("<log4j:Event") || trimmed.starts_with("<Event ") {
+            head = "[${attribute(trimmed, "thread")}/${attribute(trimmed, "level")}]: "
+            continue
+        } else if trimmed.starts_with("<log4j:") || trimmed.starts_with("</log4j:") || trimmed.starts_with("</Event>") || trimmed.starts_with("<Instant ") {
+            continue
+        } else {
+            out.push(line.clone())
+            continue
+        }
+        if body.contains("]]>") {
+            inside = false
+            let first = ""
+            for part in body.split("]]>") {
+                first = part.clone()
+                break
+            }
+            body = move first
+        }
+        if !body.is_empty() { out.push("$head$body") }
+        head = ""
+    }
+    out
+}
+
+pub fn log_tail(root: str, id: str, count: u64) -> Vec<str> needs { std.sys.Fs } {
+    let path = "${instance_dir(root, id)}/latest-launch.log"
+    let text = try { read_text(path)? } catch { Oops { .. } => "" }
+    let lines = plain_log(text)
+    let from = if lines.len() > count { lines.len() - count } else { 0 }
+    let out: Vec<str> = []
+    for i in from..lines.len() { out.push(censor(lines[i])) }
+    out
+}
+
+/// Alte Versionen schreiben das Zugangs-Token ins Log; nicht anzeigen und nicht mitkopieren.
+pub fn censor(line: str) -> str {
+    if !line.contains("Session ID is ") { return line.clone() }
+    for part in line.split("Session ID is ") { return "${part}Session ID is <hidden>)" }
+    ""
+}
+
+pub fn desktop_shortcut(root: str, inst: Instance) -> str needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => fail Oops { msg: "Cannot find the launcher's own path" } }
+    let q_exe = exe.replace("'", "''")
+    let q_name = slug(inst.name)
+    let script = "$$d=[Environment]::GetFolderPath('Desktop'); $$s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $$d '$q_name.lnk')); $$s.TargetPath='$q_exe'; $$s.Arguments='--launch ${inst.id}'; $$s.Save()"
+    let out = run_program("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", move script])?
+    if !exit_ok(out.status) { fail Oops { msg: "Creating the shortcut failed" } }
+    "Shortcut '$q_name' created on the desktop"
+}

@@ -1,0 +1,174 @@
+namespace bloodlauncher
+
+@derive(std.Json)
+pub struct Settings {
+    pub java_path: str = ""
+    pub min_mem: u64 = 512
+    pub max_mem: u64 = 4096
+    pub width: u64 = 854
+    pub height: u64 = 480
+    pub jvm_args: str = ""
+    pub msa_client_id: str = ""
+    pub selected_account: str = ""
+    pub cat: bool = false
+    pub sort_by_playtime: bool = false
+    pub close_on_launch: bool = false
+    pub show_console: bool = true
+}
+
+@derive(std.Json)
+pub struct Instance {
+    pub id: str = ""
+    pub name: str = ""
+    pub group: str = ""
+    pub mc: str = ""
+    /// vanilla, fabric, quilt, forge oder neoforge
+    pub loader: str = "vanilla"
+    pub loader_version: str = ""
+    pub icon: str = "grass"
+    pub java_path: str = ""
+    pub max_mem: u64 = 0
+    pub jvm_args: str = ""
+    pub server: str = ""
+    pub notes: str = ""
+    pub playtime: u64 = 0
+    pub last_played: str = ""
+    pub last_session: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Account {
+    /// "msa" oder "offline"
+    pub kind: str = "offline"
+    pub name: str = ""
+    pub uuid: str = ""
+    pub access_token: str = ""
+    pub refresh_token: str = ""
+    pub expires_at: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Accounts {
+    pub list: Vec<Account> = []
+}
+
+pub fn data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODLAUNCHER_DIR") is .Some(d) {
+        return d.replace("\\", "/")
+    }
+    let base = std.sys.Env.var("APPDATA") ?? "."
+    "${base.replace("\\", "/")}/BloodLauncher"
+}
+
+pub fn instance_dir(root: str, id: str) -> str { "$root/instances/$id" }
+
+pub fn game_dir(root: str, id: str) -> str { "$root/instances/$id/minecraft" }
+
+pub fn load_settings(root: str) -> Settings needs { std.sys.Fs } {
+    try {
+        let text = read_text("$root/settings.json")?
+        std.json.decode<Settings>(text)?
+    } catch {
+        Oops { .. } => Settings {},
+        std.json.Bad { .. } => Settings {},
+    }
+}
+
+pub fn save_settings(root: str, s: Settings) needs { std.sys.Fs } fails { Oops } {
+    write_file("$root/settings.json", std.json.encode(s))?
+}
+
+pub fn load_instance(root: str, id: str) -> Instance needs { std.sys.Fs } fails { Oops } {
+    let text = read_text("${instance_dir(root, id)}/instance.json")?
+    try { std.json.decode<Instance>(text)? } catch {
+        std.json.Bad { .. } => fail Oops { msg: "instance.json of $id is damaged" },
+    }
+}
+
+pub fn save_instance(root: str, inst: Instance) needs { std.sys.Fs } fails { Oops } {
+    write_file("${instance_dir(root, inst.id)}/instance.json", std.json.encode(inst))?
+}
+
+pub fn load_instances(root: str) -> Vec<Instance> needs { std.sys.Fs } {
+    let out: Vec<Instance> = []
+    for id in list_names("$root/instances", true) {
+        try {
+            let inst = load_instance(root, id)?
+            out.push(move inst)
+        } catch { Oops { .. } => {} }
+    }
+    out.sort_by_key { i => std.text.ascii_lower_str(i.name) }
+    out
+}
+
+/// Freie Ordner-Kennung zu einem Namen.
+pub fn free_id(root: str, name: str) -> str needs { std.sys.Fs } {
+    let base = slug(name)
+    let id = base.clone()
+    let n: u64 = 2
+    while exists(instance_dir(root, id)) {
+        id = "${base}_$n"
+        n += 1
+    }
+    id
+}
+
+pub fn create_instance(root: str, name: str, mc: str, loader: str, group: str) -> Instance needs { std.sys.Fs } fails { Oops } {
+    if name.trim().is_empty() { fail Oops { msg: "Please enter a name" } }
+    if mc.is_empty() { fail Oops { msg: "Please choose a Minecraft version" } }
+    let id = free_id(root, name)
+    let inst = Instance { id: id.clone(), name: name.clone(), mc: mc.clone(), loader: loader.clone(), group: group.clone() }
+    make_dirs(game_dir(root, id))?
+    save_instance(root, inst)?
+    inst
+}
+
+pub fn copy_instance(root: str, id: str, name: str) -> Instance needs { std.sys.Fs } fails { Oops } {
+    let inst = load_instance(root, id)?
+    let new_id = free_id(root, name)
+    copy_tree(instance_dir(root, id), instance_dir(root, new_id))?
+    inst.id = new_id.clone()
+    inst.name = name.clone()
+    inst.playtime = 0
+    inst.last_played = ""
+    inst.last_session = 0
+    save_instance(root, inst)?
+    inst
+}
+
+pub fn delete_instance(root: str, id: str) needs { std.sys.Fs } fails { Oops } {
+    if id.is_empty() || !safe_rel(id) || id.contains("/") || id == "." { fail Oops { msg: "Invalid instance" } }
+    remove_dir(instance_dir(root, id))?
+}
+
+pub fn load_accounts(root: str) -> Accounts needs { std.sys.Fs } {
+    try {
+        let text = read_text("$root/accounts.json")?
+        std.json.decode<Accounts>(text)?
+    } catch {
+        Oops { .. } => Accounts {},
+        std.json.Bad { .. } => Accounts {},
+    }
+}
+
+pub fn save_accounts(root: str, a: Accounts) needs { std.sys.Fs } fails { Oops } {
+    write_file("$root/accounts.json", std.json.encode(a))?
+}
+
+pub fn upsert_account(root: str, move acc: Account) needs { std.sys.Fs } fails { Oops } {
+    let all = load_accounts(root)
+    let kept: Vec<Account> = []
+    for a in all.list {
+        if !(a.name == acc.name && a.kind == acc.kind) { kept.push(a.clone()) }
+    }
+    kept.push(move acc)
+    save_accounts(root, Accounts { list: move kept })?
+}
+
+/// Wie bei Prism: Offline-Konten gibt es erst, wenn ein Microsoft-Konto mit Spielbesitz da ist.
+pub fn owns_game(a: Accounts) -> bool {
+    for x in a.list {
+        if x.kind == "msa" { return true }
+    }
+    false
+}

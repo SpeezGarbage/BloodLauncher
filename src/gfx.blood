@@ -1,0 +1,340 @@
+namespace bloodlauncher
+
+// Zeichnen mit GDI. Die Ansichten sammeln nur Zeichenbefehle (`Op`), hier werden sie
+// ausgeführt: erst in ein Hilfsbild, dann in einem Rutsch ins Fenster. Das Hilfsbild
+// wird danach wieder freigegeben, es bleibt also kein Bildpuffer im Speicher.
+
+/// Schriften wie in Qt unter Windows.
+pub const F_TEXT: u64 = 0
+pub const F_BOLD: u64 = 1
+pub const F_HEADER: u64 = 2
+pub const F_TITLE: u64 = 3
+pub const F_MONO: u64 = 4
+
+pub enum Op {
+    Fill { x: i64, y: i64, w: i64, h: i64, color: u32 },
+    /// Senkrechter Verlauf
+    Shade { x: i64, y: i64, w: i64, h: i64, top: u32, bottom: u32 },
+    /// Rechteck mit runden Ecken und Rahmen
+    Round { x: i64, y: i64, w: i64, h: i64, fill: u32, edge: u32 },
+    /// Nur Rahmen mit runden Ecken
+    Frame { x: i64, y: i64, w: i64, h: i64, edge: u32 },
+    Text { x: i64, y: i64, text: str, color: u32, font: u64 },
+    Image { x: i64, y: i64, w: i64, h: i64, name: str },
+    Clip { x: i64, y: i64, w: i64, h: i64 },
+    Unclip,
+}
+
+/// Zeichenbreiten je Schrift, damit die Ansichten ohne Windows rechnen können.
+pub struct Metrics {
+    pub widths: Vec<i64> = []
+}
+
+/// Zeichen, deren Breite gemessen wird: ASCII 32..126, dann diese.
+const EXTRA: str = "ÄÖÜäöüß…"
+const GLYPH_COUNT: u64 = 103
+const FONT_COUNT: u64 = 5
+
+fn glyph_index(code: u32) -> u64 {
+    if code < 32u32 { return 0u64 }
+    if code <= 126u32 { return (code - 32u32).to_u64() }
+    match code.to_u64() {
+        196 => 95,
+        214 => 96,
+        220 => 97,
+        228 => 98,
+        246 => 99,
+        252 => 100,
+        223 => 101,
+        8230 => 102,
+        _ => 78,
+    }
+}
+
+pub fn Metrics.width(m: Metrics, text: str, font: u64) -> i64 {
+    let n: i64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let (code, len) = next_char(text, i)
+        i += len
+        let at = font * GLYPH_COUNT + glyph_index(code)
+        if at < m.widths.len() { n += m.widths[at] } else { n += 7 }
+    }
+    n
+}
+
+/// Auf höchstens `width` Pixel kürzen, wie Qt mit "…".
+pub fn Metrics.fit(m: Metrics, text: str, width: i64, font: u64) -> str {
+    if m.width(text, font) <= width { return text.clone() }
+    let dots = m.width("…", font)
+    let used: i64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let (_, len) = next_char(text, i)
+        let w = m.width(text[i..i + len], font)
+        if used + w + dots > width { break }
+        used += w
+        i += len
+    }
+    "${text[0..i]}…"
+}
+
+/// Umbruch an Leerzeichen; höchstens `max` Zeilen.
+pub fn Metrics.wrap(m: Metrics, text: str, width: i64, font: u64, max: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let line = ""
+    for word in text.split(" ") {
+        let next = if line.is_empty() { word.clone() } else { "$line $word" }
+        if m.width(next, font) > width && !line.is_empty() && lines.len() + 1 < max {
+            lines.push(line.clone())
+            line = word.clone()
+        } else {
+            line = next.clone()
+        }
+    }
+    lines.push(m.fit(line, width, font))
+    lines
+}
+
+fn create_font(font: u64, percent: i64) -> u64 needs { Win } {
+    // (Höhe bei 96 DPI, Stärke, Schriftart); 12 px = Qts "Segoe UI 9pt"
+    let (height, weight, face) = match font {
+        1 => (12i64, 700i32, "Segoe UI"),
+        2 => (15i64, 700i32, "Segoe UI"),
+        3 => (27i64, 700i32, "Segoe UI"),
+        4 => (12i64, 400i32, "Consolas"),
+        _ => (12i64, 400i32, "Segoe UI"),
+    }
+    let name = wide(face)
+    let scaled: i64 = height * percent / 100
+    Win.CreateFontW((0 - scaled).to_i32(), 0i32, 0i32, 0i32, weight, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32, 5u32, 0u32, name.view_of())
+}
+
+/// Misst alle Zeichen einmal (in Maßen bei 96 DPI).
+pub fn measure_fonts() -> Metrics needs { Win } {
+    let screen = Win.GetDC(0u64)
+    let dc = Win.CreateCompatibleDC(screen)
+    let chars: Vec<str> = []
+    for c in 32u32..127u32 {
+        let bytes = std.bytes.Bytes.new()
+        push_code(mut bytes, c)
+        chars.push(bytes.to_str() catch { _ => " " })
+    }
+    let i: u64 = 0
+    while i < EXTRA.len() {
+        let (_, len) = next_char(EXTRA, i)
+        chars.push(EXTRA[i..i + len].clone())
+        i += len
+    }
+    let widths: Vec<i64> = []
+    for font in 0u64..FONT_COUNT {
+        let handle = create_font(font, 100)
+        let old = Win.SelectObject(dc, handle)
+        for c in chars {
+            let w = wide(c)
+            let size = WinSize {}
+            let _ = Win.GetTextExtentPoint32W(dc, w.view_of(), 1i32, mut size)
+            widths.push(size.cx.to_i64())
+        }
+        let _ = Win.SelectObject(dc, old)
+        let _ = Win.DeleteObject(handle)
+    }
+    let _ = Win.DeleteDC(dc)
+    let _ = Win.ReleaseDC(0u64, screen)
+    Metrics { widths: move widths }
+}
+
+/// Das eingebettete Paket mit allen Bildern.
+pub fn asset_bytes() -> Vec<u8> { ASSETS.to_vec() }
+
+/// Sucht ein Bild im Paket und entpackt es; leer, wenn es fehlt.
+/// Aufbau je Eintrag: Namenslänge, Name, Datenlänge (4 Byte), Deflate-Daten.
+fn unpacked(assets: [u8], key: str) -> Vec<u8> {
+    let want = std.bytes.of_str(key)
+    let i: u64 = 0
+    while i < assets.len() {
+        let name_end = i + 1u64 + assets[i].to_u64()
+        let start = name_end + 4u64
+        let size = assets[name_end].to_u64() | (assets[name_end + 1u64].to_u64() << 8u64) | (assets[name_end + 2u64].to_u64() << 16u64) | (assets[name_end + 3u64].to_u64() << 24u64)
+        if assets[i + 1u64..name_end] == want.view_of() {
+            return try { std.compress.deflate.inflate(assets[start..start + size], std.compress.deflate.Options {})? } catch {
+                _ => [],
+            }
+        }
+        i = start + size
+    }
+    []
+}
+
+/// Bildpunkte eines Bildes (BGRA, Deckkraft eingerechnet). Endung "!" = ausgegraut,
+/// "~" = ausgewählt (rot eingefärbt, wie Qt es bei markierten Symbolen tut).
+pub fn asset_pixels(assets: [u8], name: str) -> (i32, i32, Vec<u32>) {
+    let gray = name.ends_with("!")
+    let tint = name.ends_with("~")
+    let key = if gray || tint { name[0..name.len() - 1].clone() } else { name.clone() }
+    let data = unpacked(assets, key)
+    let out: Vec<u32> = []
+    if data.len() < 4 { return (0i32, 0i32, move out) }
+    let w = data[0].to_u32() | (data[1].to_u32() << 8u32)
+    let h = data[2].to_u32() | (data[3].to_u32() << 8u32)
+    let i: u64 = 4
+    while i + 4u64 <= data.len() {
+        let b = data[i].to_u32()
+        let g = data[i + 1u64].to_u32()
+        let r = data[i + 2u64].to_u32()
+        let a = data[i + 3u64].to_u32()
+        if gray {
+            let v = (r * 11u32 + g * 16u32 + b * 5u32) / 64u32
+            out.push(v | (v << 8u32) | (v << 16u32) | ((a / 2u32) << 24u32))
+        } else {
+            if tint {
+                b = (b * 7u32 + a * 89u32 * 3u32 / 255u32) / 10u32
+                g = (g * 7u32 + a * 89u32 * 3u32 / 255u32) / 10u32
+                r = (r * 7u32 + a * 219u32 * 3u32 / 255u32) / 10u32
+            }
+            out.push(b | (g << 8u32) | (r << 16u32) | (a << 24u32))
+        }
+        i += 4u64
+    }
+    (w.to_i32(), h.to_i32(), move out)
+}
+
+/// Ein geladenes Bild als GDI-Bitmap.
+pub struct Picture {
+    pub name: str
+    pub dc: u64
+    pub w: i32
+    pub h: i32
+}
+
+pub struct Painter {
+    pub fonts: Vec<u64> = []
+    pub pictures: Vec<Picture> = []
+    /// Skalierung in Prozent (100 = 96 DPI)
+    pub percent: i64 = 100
+    pub assets: Vec<u8> = []
+}
+
+pub fn Painter.new() -> Painter needs { Win } {
+    let screen = Win.GetDC(0u64)
+    let dpi = Win.GetDeviceCaps(screen, 88i32).to_i64()
+    let _ = Win.ReleaseDC(0u64, screen)
+    let percent: i64 = if dpi >= 96 { dpi * 100 / 96 } else { 100 }
+    let fonts: Vec<u64> = []
+    for font in 0u64..FONT_COUNT { fonts.push(create_font(font, percent)) }
+    Painter { fonts: move fonts, percent, assets: asset_bytes() }
+}
+
+/// Lädt ein Bild beim ersten Gebrauch; liefert seine Stelle in `pictures`.
+fn Painter.picture(mut p: Painter, screen: u64, name: str) -> u64 needs { Win } {
+    for i in 0u64..p.pictures.len() {
+        if p.pictures[i].name == name { return i }
+    }
+    let (w, h, pixels) = asset_pixels(p.assets.view_of(), name)
+    let dc = 0u64
+    if w > 0i32 && h > 0i32 {
+        let bitmap = Win.CreateCompatibleBitmap(screen, w, h)
+        let header = BitmapHeader { width: w, height: 0i32 - h }
+        let _ = Win.SetDIBits(screen, bitmap, 0u32, h.to_u32(), pixels.view_of(), mut header, 0u32)
+        dc = Win.CreateCompatibleDC(screen)
+        let _ = Win.SelectObject(dc, bitmap)
+    }
+    p.pictures.push(Picture { name: name.clone(), dc, w, h })
+    p.pictures.len() - 1u64
+}
+
+/// 0xRRGGBB -> COLORREF
+fn bgr(color: u32) -> u32 {
+    ((color & 255u32) << 16u32) | (color & 0x00ff00u32) | ((color >> 16u32) & 255u32)
+}
+
+fn mix(a: u32, b: u32, step: i64, steps: i64) -> u32 {
+    let out = 0u32
+    for shift in [16u32, 8u32, 0u32] {
+        let x = ((a >> shift) & 255u32).to_i64()
+        let y = ((b >> shift) & 255u32).to_i64()
+        let v = x + (y - x) * step / std.num.max(steps, 1)
+        out = out | (std.num.min(std.num.max(v, 0), 255).to_u64().to_u32() << shift)
+    }
+    out
+}
+
+fn Painter.px(p: Painter, v: i64) -> i32 { (v * p.percent / 100).to_i32() }
+
+fn Painter.block(p: Painter, dc: u64, x: i64, y: i64, w: i64, h: i64, color: u32) needs { Win } {
+    if w <= 0 || h <= 0 { return }
+    let _ = Win.SetDCBrushColor(dc, bgr(color))
+    let left = p.px(x)
+    let top = p.px(y)
+    // PATCOPY
+    let _ = Win.PatBlt(dc, left, top, p.px(x + w) - left, p.px(y + h) - top, 0x00F00021u32)
+}
+
+/// Führt die Befehle aus und zeigt das Ergebnis im Fenster (`width`/`height` in Bildpunkten).
+pub fn Painter.show(mut p: Painter, hwnd: u64, width: i64, height: i64, ops: Vec<Op>) needs { Win } {
+    if width <= 0 || height <= 0 { return }
+    let w = width.to_i32()
+    let h = height.to_i32()
+    let screen = Win.GetDC(hwnd)
+    let dc = Win.CreateCompatibleDC(screen)
+    let bitmap = Win.CreateCompatibleBitmap(screen, w, h)
+    let old_bitmap = Win.SelectObject(dc, bitmap)
+    // DC_BRUSH, DC_PEN: Farbe pro Aufruf setzbar, nichts anzulegen
+    let old_brush = Win.SelectObject(dc, Win.GetStockObject(18i32))
+    let old_pen = Win.SelectObject(dc, Win.GetStockObject(19i32))
+    let _ = Win.SetBkMode(dc, 1i32)
+    for op in ops {
+        match op {
+            .Fill { x, y, w, h, color } => p.block(dc, x, y, w, h, color),
+            .Shade { x, y, w, h, top, bottom } => {
+                for row in 0..h { p.block(dc, x, y + row, w, 1, mix(top, bottom, row, h - 1)) }
+            }
+            .Round { x, y, w, h, fill, edge } => {
+                let _ = Win.SetDCBrushColor(dc, bgr(fill))
+                let _ = Win.SetDCPenColor(dc, bgr(edge))
+                let _ = Win.RoundRect(dc, p.px(x), p.px(y), p.px(x + w), p.px(y + h), p.px(5), p.px(5))
+            }
+            .Frame { x, y, w, h, edge } => {
+                p.block(dc, x + 2, y, w - 4, 1, edge)
+                p.block(dc, x + 2, y + h - 1, w - 4, 1, edge)
+                p.block(dc, x, y + 2, 1, h - 4, edge)
+                p.block(dc, x + w - 1, y + 2, 1, h - 4, edge)
+                p.block(dc, x + 1, y + 1, 1, 1, edge)
+                p.block(dc, x + w - 2, y + 1, 1, 1, edge)
+                p.block(dc, x + 1, y + h - 2, 1, 1, edge)
+                p.block(dc, x + w - 2, y + h - 2, 1, 1, edge)
+            }
+            .Text { x, y, text, color, font } => {
+                if font < p.fonts.len() {
+                    let _ = Win.SelectObject(dc, p.fonts[font])
+                    let _ = Win.SetTextColor(dc, bgr(color))
+                    let s = wide(text)
+                    let _ = Win.TextOutW(dc, p.px(x), p.px(y), s.view_of(), (s.len() - 1u64).to_i32())
+                }
+            }
+            .Image { x, y, w, h, name } => {
+                let i = p.picture(screen, name)
+                let source = p.pictures[i].dc
+                if source != 0u64 {
+                    // AC_SRC_OVER mit Alphakanal
+                    let _ = Win.GdiAlphaBlend(dc, p.px(x), p.px(y), p.px(w), p.px(h), source, 0i32, 0i32, p.pictures[i].w, p.pictures[i].h, 0x01FF0000u32)
+                }
+            }
+            .Clip { x, y, w, h } => {
+                let _ = Win.SelectClipRgn(dc, 0u64)
+                let _ = Win.IntersectClipRect(dc, p.px(x), p.px(y), p.px(x + w), p.px(y + h))
+            }
+            .Unclip => {
+                let _ = Win.SelectClipRgn(dc, 0u64)
+            }
+        }
+    }
+    // SRCCOPY
+    let _ = Win.BitBlt(screen, 0i32, 0i32, w, h, dc, 0i32, 0i32, 0x00CC0020u32)
+    let _ = Win.SelectObject(dc, old_pen)
+    let _ = Win.SelectObject(dc, old_brush)
+    let _ = Win.SelectObject(dc, old_bitmap)
+    let _ = Win.DeleteObject(bitmap)
+    let _ = Win.DeleteDC(dc)
+    let _ = Win.ReleaseDC(hwnd, screen)
+}

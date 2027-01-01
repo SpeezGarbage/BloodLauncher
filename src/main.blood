@@ -1,0 +1,369 @@
+namespace bloodlauncher
+
+// Einstieg: Fenster, Hintergrundjob (--worker) oder Direktstart (--launch <id>).
+// Das Hauptfenster ist 800x600 wie in Prisms MainWindow.ui; jeder Dialog ist ein eigenes Fenster.
+
+struct Options {
+    launch: str = ""
+    page: str = ""
+    /// Für Tests: Fenster zeigen, ohne dem Nutzer den Tastaturfokus zu nehmen
+    quiet: bool = false
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "--worker" {
+        let rest: Vec<str> = []
+        for i in 1..args.len() { rest.push(args[i].clone()) }
+        return provide { Win } { run_worker(rest) }
+    }
+    let root = data_dir()
+    try { make_dirs("$root/instances")? } catch { Oops { .. } => return 1u8 }
+
+    let options = Options {}
+    for i in 0..args.len() {
+        if args[i] == "--quiet" { options.quiet = true }
+        if i + 1 < args.len() {
+            if args[i] == "--launch" { options.launch = args[i + 1].clone() }
+            if args[i] == "--page" { options.page = args[i + 1].clone() }
+        }
+    }
+    let state = App.new(root)
+
+    provide { Win } { window(move state, options) }
+}
+
+/// Öffnet zum Testen direkt einen Dialog.
+fn preview_page(mut s: App, name: str) needs { Win, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match name {
+        "add" => update(mut s, Msg.Go(Page.Add)),
+        "settings" => update(mut s, Msg.Go(Page.Settings)),
+        "accounts" => update(mut s, Msg.Go(Page.Accounts)),
+        "about" => update(mut s, Msg.Go(Page.About)),
+        "icon" => update(mut s, Msg.ChangeIcon),
+        "edit" => update(mut s, Msg.Edit),
+        _ => {}
+    }
+}
+
+/// Fenster der Systemklasse "STATIC" mit der Standard-Fensterfunktion.
+/// `width`/`height` sind die Maße des Inhalts in Bildpunkten. Mit `owner` wird es ein Dialog,
+/// der mittig darüber erscheint.
+fn open_window(title: str, width: i64, height: i64, style: u32, owner: u64) -> u64 needs { Win } {
+    let class = wide("STATIC")
+    let name = wide(title)
+    let user = wide("user32.dll")
+    let r = WinRect { left: 0i32, top: 0i32, right: width.to_i32(), bottom: height.to_i32() }
+    let _ = Win.AdjustWindowRectEx(mut r, style, 0i32, 0u32)
+    let outer_w = r.right - r.left
+    let outer_h = r.bottom - r.top
+    let x: i32 = (Win.GetSystemMetrics(0i32) - outer_w) / 2i32
+    let y: i32 = (Win.GetSystemMetrics(1i32) - outer_h) / 2i32
+    if owner != 0u64 {
+        let o = WinRect {}
+        let _ = Win.GetWindowRect(owner, mut o)
+        x = o.left + (o.right - o.left - outer_w) / 2i32
+        y = o.top + (o.bottom - o.top - outer_h) / 2i32
+    }
+    if x < 0i32 { x = 0i32 }
+    if y < 0i32 { y = 0i32 }
+    let hwnd = Win.CreateWindowExW(0u32, class.view_of(), name.view_of(), style, x, y, outer_w, outer_h, owner, 0u64, 0u64, 0u64)
+    if hwnd == 0u64 { return 0u64 }
+    let proc = Win.GetProcAddress(Win.GetModuleHandleW(.Some(user.view_of())), c"DefWindowProcW")
+    let _ = Win.SetWindowLongPtrW(hwnd, -4i32, proc)
+    let icon = Win.LoadIconW(Win.GetModuleHandleW(.None), 1u64)
+    let _ = Win.SendMessageW(hwnd, 0x80u32, 0u64, icon)
+    let _ = Win.SendMessageW(hwnd, 0x80u32, 1u64, icon)
+    // Dunkle Titelzeile
+    let dark = 1i32
+    let _ = Win.DwmSetWindowAttribute(hwnd, 20u32, mut dark, 4u32)
+    hwnd
+}
+
+/// Passt die Maße des Inhalts an das Fenster an; `true`, wenn sich etwas geändert hat.
+fn resize(mut v: Screen, hwnd: u64, percent: i64) -> bool needs { Win } {
+    let r = WinRect {}
+    let _ = Win.GetClientRect(hwnd, mut r)
+    let w = r.right.to_i64() * 100 / percent
+    let h = r.bottom.to_i64() * 100 / percent
+    // Minimiert: nichts ändern.
+    if w <= 0 || h <= 0 || (w == v.w && h == v.h) { return false }
+    v.w = w
+    v.h = h
+    true
+}
+
+fn paint(mut v: Screen, mut p: Painter, s: App, hwnd: u64, dialog: bool) needs { Win } {
+    if dialog { draw_dialog(mut v, s) } else { draw_main(mut v, s) }
+    let r = WinRect {}
+    let _ = Win.GetClientRect(hwnd, mut r)
+    let ops = std.mem.replace(mut v.ops, [])
+    p.show(hwnd, r.right.to_i64(), r.bottom.to_i64(), ops)
+}
+
+fn window(move state: App, options: Options) -> u8 needs { Win, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let s = move state
+    let _ = Win.SetProcessDPIAware()
+    if !options.launch.is_empty() {
+        s.selected = options.launch.clone()
+        update(mut s, Msg.Launch)
+    } else {
+        try { start_job(mut s, "news", [], "", "News")? } catch { Oops { .. } => {} }
+    }
+    if !options.page.is_empty() { preview_page(mut s, options.page) }
+
+    let painter = Painter.new()
+    let percent = painter.percent
+    let metrics = measure_fonts()
+    let v = Screen { metrics: Metrics { widths: metrics.widths.clone() } }
+    let d = Screen { metrics: move metrics }
+    let show: i32 = if options.quiet { 4i32 } else { 5i32 }
+
+    // WS_OVERLAPPEDWINDOW
+    let hwnd = open_window("Blood Launcher $VERSION", 800 * percent / 100, 600 * percent / 100, 0x00CF0000u32, 0u64)
+    if hwnd == 0u64 { return 2u8 }
+    s.hwnd = hwnd
+    let _ = resize(mut v, hwnd, percent)
+    let _ = Win.ShowWindow(hwnd, show)
+    // Takt für laufende Aufgaben
+    let _ = Win.SetTimer(0u64, 0u64, 350u32, 0u64)
+
+    // Das Dialogfenster und die Seite, die es zeigt.
+    let dialog: u64 = 0u64
+    let shown = Page.Main
+    let shown_id = ""
+
+    let msg = WinMsg {}
+    let hover_main: u64 = 0
+    let hover_dialog: u64 = 0
+    while true {
+        // Dialog zur aktuellen Seite öffnen oder schließen.
+        let wanted = if s.page == Page.Edit { s.edit.id.clone() } else { "" }
+        if s.page != shown || wanted != shown_id {
+            if dialog != 0u64 {
+                let _ = Win.DestroyWindow(dialog)
+                dialog = 0u64
+            }
+            shown = s.page
+            shown_id = wanted.clone()
+            if shown != Page.Main {
+                let (w, h, sizable) = dialog_size(shown)
+                // Titelzeile, Schließen und ggf. Größenrahmen
+                let style: u32 = if sizable { 0x00CD0000u32 } else { 0x00C80000u32 }
+                dialog = open_window(dialog_title(s), w * percent / 100, h * percent / 100, style, hwnd)
+                if dialog == 0u64 {
+                    s.page = Page.Main
+                    shown = Page.Main
+                } else {
+                    d.w = 0
+                    d.mx = -1
+                    d.my = -1
+                    let _ = resize(mut d, dialog, percent)
+                    let _ = Win.ShowWindow(dialog, show)
+                    paint(mut d, mut painter, s, dialog, true)
+                    let _ = Win.ValidateRect(dialog, 0u64)
+                }
+            }
+            paint(mut v, mut painter, s, hwnd, false)
+        }
+
+        if Win.GetMessageW(mut msg, 0u64, 0u32, 0u32) <= 0i32 { break }
+        let kind = msg.message.to_u64()
+        let on_main = msg.hwnd == hwnd
+        let on_dialog = dialog != 0u64 && msg.hwnd == dialog
+        let redraw = false
+
+        if kind == 15 && (on_main || on_dialog) {
+            if on_main { paint(mut v, mut painter, s, hwnd, false) } else { paint(mut d, mut painter, s, dialog, true) }
+            let _ = Win.ValidateRect(msg.hwnd, 0u64)
+            continue
+        }
+        if msg.hwnd == 0u64 && kind == 275 {
+            if !s.jobs.is_empty() {
+                update(mut s, Msg.Tick)
+                redraw = true
+            }
+        } else if on_main || on_dialog {
+            // Solange ein Dialog offen ist, nimmt das Hauptfenster nichts an (außer bei "Edit").
+            let blocked = on_main && dialog != 0u64 && shown != Page.Edit
+            let x = signed_word(msg.lparam) * 100 / percent
+            let y = signed_word(msg.lparam >> 16u32) * 100 / percent
+            // 512 Maus bewegt, 513 links, 515 doppelt, 517 rechts, 522 Rad, 675 Maus weg
+            if blocked {
+                if kind == 513 || kind == 515 || kind == 517 { let _ = Win.SetForegroundWindow(dialog) }
+            } else if kind == 512 {
+                let track = MouseTrack { hwnd: msg.hwnd }
+                let _ = Win.TrackMouseEvent(mut track)
+                if on_main {
+                    v.mx = x
+                    v.my = y
+                    let at = v.hot_at(x, y)
+                    if at != hover_main {
+                        hover_main = at
+                        redraw = true
+                    }
+                } else {
+                    d.mx = x
+                    d.my = y
+                    let at = d.hot_at(x, y)
+                    if at != hover_dialog {
+                        hover_dialog = at
+                        redraw = true
+                    }
+                }
+            } else if kind == 675 {
+                if on_main {
+                    v.mx = -1
+                    v.my = -1
+                } else {
+                    d.mx = -1
+                    d.my = -1
+                }
+                redraw = true
+            } else if kind == 513 || kind == 515 {
+                s.focus = ""
+                let picked: Option<Msg> = .None
+                if on_main {
+                    let at = v.hot_at(x, y)
+                    if at < v.hots.len() { picked = Option.Some(v.hots[at].msg.clone()) }
+                } else {
+                    let at = d.hot_at(x, y)
+                    if at < d.hots.len() { picked = Option.Some(d.hots[at].msg.clone()) }
+                }
+                if picked is .Some(m) {
+                    let toggles = match m { .Menu(_) => true, _ => false }
+                    if !toggles { s.menu = "" }
+                    // Doppelklick: Instanz starten bzw. Version übernehmen.
+                    let second: Option<Msg> = .None
+                    if kind == 515 {
+                        match m {
+                            .Select(_) => second = Option.Some(Msg.Launch),
+                            .PickVersion(_) => {
+                                if shown == Page.Add { second = Option.Some(Msg.Create) }
+                            }
+                            _ => {}
+                        }
+                    }
+                    update(mut s, m.clone())
+                    if second is .Some(next) { update(mut s, next.clone()) }
+                } else {
+                    s.menu = ""
+                }
+                redraw = true
+            } else if kind == 517 && on_main {
+                let at = v.hot_at(x, y)
+                s.menu = ""
+                if at < v.hots.len() {
+                    let m = v.hots[at].msg.clone()
+                    match m {
+                        .Select(_) => {
+                            update(mut s, m.clone())
+                            v.cx = x
+                            v.cy = y
+                            update(mut s, Msg.Menu("context"))
+                        }
+                        _ => {}
+                    }
+                }
+                redraw = true
+            } else if kind == 522 {
+                let delta = signed_word(msg.wparam >> 16u32)
+                if on_main {
+                    s.main_scroll = std.num.min(std.num.max(s.main_scroll - delta / 3, 0), v.scroll_max)
+                } else {
+                    let next = std.num.max(std.num.min(s.scroll, d.scroll_max) - delta / 3, 0)
+                    // Im Log: ganz unten bleibt angeheftet.
+                    s.scroll = if shown == Page.Edit && s.tab == "log" && next >= d.scroll_max { 1000000 } else { std.num.min(next, d.scroll_max) }
+                }
+                redraw = true
+            } else if kind == 258 {
+                let value = if on_main { v.focus_value.clone() } else { d.focus_value.clone() }
+                redraw = type_char(mut s, value, msg.wparam.to_u32(), on_dialog)
+            }
+        }
+
+        let _ = Win.TranslateMessage(mut msg)
+        let _ = Win.DispatchMessageW(mut msg)
+        if Win.IsWindow(hwnd) == 0i32 { break }
+        if s.quit {
+            let _ = Win.DestroyWindow(hwnd)
+            break
+        }
+        // Dialog über das "X" oder Alt+F4 geschlossen.
+        if dialog != 0u64 && Win.IsWindow(dialog) == 0i32 {
+            dialog = 0u64
+            if s.page == shown {
+                // "Edit" speichert beim Schließen.
+                if shown == Page.Edit { update(mut s, Msg.CloseEdit) }
+                s.page = Page.Main
+                s.focus = ""
+            }
+            redraw = true
+        }
+        if resize(mut v, hwnd, percent) { redraw = true }
+        if dialog != 0u64 && resize(mut d, dialog, percent) { redraw = true }
+        if redraw && s.page == shown && (s.page != Page.Edit || s.edit.id == shown_id) {
+            paint(mut v, mut painter, s, hwnd, false)
+            if dialog != 0u64 { paint(mut d, mut painter, s, dialog, true) }
+        }
+    }
+    0u8
+}
+
+/// Unteres 16-Bit-Wort mit Vorzeichen.
+fn signed_word(value: u64) -> i64 {
+    let w = (value & 65535u64).to_i64()
+    if w >= 32768 { w - 65536 } else { w }
+}
+
+/// Tastendruck in das Feld mit Fokus; ohne Feld wirken Eingabe und Esc auf den Dialog.
+fn type_char(mut s: App, value: str, code: u32, in_dialog: bool) -> bool needs { Win, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let c = code.to_u64()
+    if s.focus.is_empty() {
+        if c == 27 {
+            if !s.menu.is_empty() { s.menu = "" }
+            else if in_dialog { update(mut s, if s.page == Page.Edit { Msg.CloseEdit } else { Msg.Close }) }
+            return true
+        }
+        if c == 13 && in_dialog {
+            if default_action(s) is .Some(m) { update(mut s, m.clone()) }
+            return true
+        }
+        return false
+    }
+    let which = s.focus.clone()
+    if c == 27 || c == 9 {
+        s.focus = ""
+        return true
+    }
+    let next = value.clone()
+    if c == 13 {
+        if which == "e_notes" {
+            next.push("\n")
+        } else {
+            s.focus = ""
+            if default_action(s) is .Some(m) {
+                if in_dialog { update(mut s, m.clone()) }
+            }
+            return true
+        }
+    } else if c == 8 {
+        // letztes Zeichen samt UTF-8-Folgebytes entfernen
+        let n = next.len()
+        if n == 0 { return false }
+        n -= 1
+        while n > 0 && (next.byte(n) & 192u8) == 128u8 { n -= 1 }
+        next = value[0..n].clone()
+    } else if c == 22 {
+        next.push(clipboard_text(s.hwnd))
+    } else if c >= 32 {
+        let bytes = std.bytes.Bytes.new()
+        push_code(mut bytes, code)
+        let piece = bytes.to_str() catch { _ => "" }
+        next.push(piece)
+    } else {
+        return false
+    }
+    update(mut s, Msg.Field { which: move which, value: move next })
+    true
+}

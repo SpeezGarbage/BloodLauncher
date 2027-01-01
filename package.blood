@@ -1,0 +1,17 @@
+Package {
+    name: "bloodlauncher"
+    version: "0.1.0"
+    entry: "bloodlauncher.main"
+    deps: [
+        Dep { name: "zip", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["GetModuleHandleW", "GetProcAddress", "CreateWindowExW", "SetWindowLongPtrW", "ShowWindow", "GetMessageW", "TranslateMessage", "DispatchMessageW", "SendMessageW", "IsWindow", "DestroyWindow", "SetTimer", "GetClientRect", "GetSystemMetrics", "SetProcessDPIAware", "LoadIconW", "GetDC", "ReleaseDC", "ValidateRect", "SetForegroundWindow", "GetWindowRect", "AdjustWindowRectEx", "TrackMouseEvent", "EmptyClipboard", "SetClipboardData", "GetDeviceCaps", "CreateCompatibleDC", "CreateCompatibleBitmap", "SelectObject", "DeleteObject", "DeleteDC", "BitBlt", "PatBlt", "GetStockObject", "SetDCBrushColor", "SetDCPenColor", "RoundRect", "CreateFontW", "TextOutW", "GetTextExtentPoint32W", "SetTextColor", "SetBkMode", "SetDIBits", "GdiAlphaBlend", "IntersectClipRect", "SelectClipRgn", "DwmSetWindowAttribute", "OpenClipboard", "GetClipboardData", "CloseClipboard", "GlobalAlloc", "GlobalFree", "GlobalLock", "GlobalUnlock", "lstrcpyW", "lstrcpynW", "GetOpenFileNameW", "GetSaveFileNameW"]
+        windows: Link { libs: ["user32", "gdi32", "kernel32", "comdlg32", "dwmapi"] }
+    }
+    windows: Windows {
+        product: "Blood Launcher"
+        icon: "art/app.ico"
+        description: "Minecraft-Launcher, geschrieben in Blood"
+    }
+}

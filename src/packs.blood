@@ -1,0 +1,265 @@
+namespace bloodlauncher
+
+// Import (BloodLauncher, mrpack, Prism/MultiMC, CurseForge) und Export (zip, mrpack).
+
+fn big_zip() -> zip.Options {
+    zip.Options {
+        max_entries: 60000
+        max_archive_bytes: 1500000000
+        max_entry_bytes: 600000000
+        max_inflated_bytes: 3000000000
+        max_inflate_bytes: 600000000
+    }
+}
+
+fn open_zip(path: str) -> zip.Archive needs { std.sys.Fs } fails { Oops } {
+    let data = read_bytes(path)?
+    try { zip.Archive.from_bytes_with(data.view_of(), big_zip())? } catch {
+        _ => fail Oops { msg: "Not a readable ZIP archive: $path" },
+    }
+}
+
+fn entry_bytes(a: zip.Archive, index: u64) -> Vec<u8> fails { Oops } {
+    try { a.bytes_at(index, big_zip())? } catch {
+        _ => fail Oops { msg: "Damaged entry in the archive" },
+    }
+}
+
+fn entry_names(a: zip.Archive) -> Vec<str> {
+    let out: Vec<str> = []
+    let entries = a.entries()
+    for i in 0..entries.len() { out.push(entries[i].path.clone()) }
+    out
+}
+
+fn find_name(names: Vec<str>, want: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == want { return .Some(i) }
+    }
+    .None
+}
+
+fn entry_json(a: zip.Archive, names: Vec<str>, want: str) -> std.json.Value fails { Oops } {
+    let .Some(i) = find_name(names, want) else { fail Oops { msg: "$want is missing from the archive" } }
+    let data = entry_bytes(a, i)?
+    let text = try { std.text.from_utf8_slice(data.view_of())? } catch { std.Malformed { .. } => fail Oops { msg: "$want is not text" } }
+    parse_json(text)?
+}
+
+fn entry_text(a: zip.Archive, names: Vec<str>, want: str) -> str fails { Oops } {
+    let .Some(i) = find_name(names, want) else { fail Oops { msg: "$want is missing from the archive" } }
+    let data = entry_bytes(a, i)?
+    try { std.text.from_utf8_slice(data.view_of())? } catch { std.Malformed { .. } => fail Oops { msg: "$want is not text" } }
+}
+
+/// Entpackt alle Einträge unter `prefix` nach `target`.
+fn unpack(a: zip.Archive, names: Vec<str>, prefix: str, target: str, status: str) needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        if !name.starts_with(prefix) || name.ends_with("/") { continue }
+        let rel = name[prefix.len()..name.len()].clone()
+        if !safe_rel(rel) { continue }
+        if i % 50 == 0 { progress(status, "running", "Extracting", i, names.len()) }
+        let data = entry_bytes(a, i)?
+        write_bytes("$target/$rel", move data)?
+    }
+}
+
+fn new_named(root: str, name: str, mc: str, loader: str, lv: str) -> Instance needs { std.sys.Fs } fails { Oops } {
+    let inst = create_instance(root, name, mc, loader, "")?
+    inst.loader_version = lv.clone()
+    save_instance(root, inst)?
+    inst
+}
+
+fn import_mrpack(root: str, a: zip.Archive, names: Vec<str>, name: str, status: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let index = entry_json(a, names, "modrinth.index.json")?
+    let title = if name.is_empty() { jstr(index, "name") } else { name.clone() }
+    let mc = ""
+    let loader = "vanilla"
+    let lv = ""
+    if index.get_view("dependencies") is .Some(d) {
+        mc = jstr(d, "minecraft")
+        let keys: Vec<str> = ["fabric-loader", "quilt-loader", "forge", "neoforge"]
+        let kinds: Vec<str> = ["fabric", "quilt", "forge", "neoforge"]
+        for i in 0..keys.len() {
+            let found = jstr(d, keys[i])
+            if !found.is_empty() {
+                loader = kinds[i].clone()
+                lv = move found
+            }
+        }
+    }
+    let inst = new_named(root, title, mc, loader, lv)?
+    let game = game_dir(root, inst.id)
+    let items: Vec<Fetch> = []
+    if index.get_view("files") is .Some(files) {
+        for i in 0..files.len() {
+            if files.at_view(i) is .Some(f) {
+                let rel = jstr(f, "path")
+                if !safe_rel(rel) { fail Oops { msg: "Unsafe path in modpack: $rel" } }
+                if f.get_view("env") is .Some(env) {
+                    if jstr(env, "client") == "unsupported" { continue }
+                }
+                let sha1 = ""
+                if f.get_view("hashes") is .Some(h) { sha1 = jstr(h, "sha1") }
+                let url = ""
+                if f.get_view("downloads") is .Some(list) {
+                    if list.at_view(0) is .Some(u) { url = u.as_str() ?? "" }
+                }
+                if !url.starts_with("https://") { fail Oops { msg: "Disallowed download address in modpack" } }
+                items.push(Fetch { url: move url, path: "$game/$rel", sha1: move sha1, size: jnum(f, "fileSize") })
+            }
+        }
+    }
+    fetch_all(root, items, "Downloading modpack files", status)?
+    unpack(a, names, "overrides/", game, status)?
+    unpack(a, names, "client-overrides/", game, status)?
+    inst.id.clone()
+}
+
+fn ini_value(text: str, key: str) -> str {
+    let want = "$key="
+    for line in text.lines() {
+        if line.starts_with(want) { return line[want.len()..line.len()].trim().clone() }
+    }
+    ""
+}
+
+fn import_prism(root: str, a: zip.Archive, names: Vec<str>, prefix: str, name: str, status: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let cfg = entry_text(a, names, "${prefix}instance.cfg")?
+    let pack = entry_json(a, names, "${prefix}mmc-pack.json")?
+    let mc = ""
+    let loader = "vanilla"
+    let lv = ""
+    if pack.get_view("components") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(c) {
+                let uid = jstr(c, "uid")
+                let version = jstr(c, "version")
+                if uid == "net.minecraft" { mc = version.clone() }
+                if uid == "net.fabricmc.fabric-loader" {
+                    loader = "fabric"
+                    lv = version.clone()
+                }
+                if uid == "org.quiltmc.quilt-loader" {
+                    loader = "quilt"
+                    lv = version.clone()
+                }
+                if uid == "net.minecraftforge" {
+                    loader = "forge"
+                    lv = version.clone()
+                }
+                if uid == "net.neoforged" {
+                    loader = "neoforge"
+                    lv = version.clone()
+                }
+            }
+        }
+    }
+    let title = if name.is_empty() { ini_value(cfg, "name") } else { name.clone() }
+    if title.is_empty() { title = "Import" }
+    let inst = new_named(root, title, mc, loader, lv)?
+    let folder = "${prefix}.minecraft/"
+    for n in names {
+        if n.starts_with("${prefix}minecraft/") { folder = "${prefix}minecraft/" }
+    }
+    unpack(a, names, folder, game_dir(root, inst.id), status)?
+    inst.id.clone()
+}
+
+fn import_curse(root: str, a: zip.Archive, names: Vec<str>, name: str, status: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let m = entry_json(a, names, "manifest.json")?
+    let mc = ""
+    let loader = "vanilla"
+    let lv = ""
+    if m.get_view("minecraft") is .Some(game) {
+        mc = jstr(game, "version")
+        if game.get_view("modLoaders") is .Some(list) {
+            if list.at_view(0) is .Some(first) {
+                let parts = jstr(first, "id").split("-")
+                if parts.len() > 1 {
+                    loader = parts[0].clone()
+                    lv = parts[1].clone()
+                }
+            }
+        }
+    }
+    let title = if name.is_empty() { jstr(m, "name") } else { name.clone() }
+    let inst = new_named(root, title, mc, loader, lv)?
+    let overrides = jstr(m, "overrides")
+    if overrides.is_empty() { overrides = "overrides" }
+    unpack(a, names, "$overrides/", game_dir(root, inst.id), status)?
+    let missing: u64 = 0
+    if m.get_view("files") is .Some(files) { missing = files.len() }
+    if missing > 0 {
+        inst.notes = "$missing CurseForge mods are missing (CurseForge requires its own API key)."
+        save_instance(root, inst)?
+    }
+    inst.id.clone()
+}
+
+/// Erkennt das Format am Inhalt und legt eine neue Instanz an.
+pub fn import_pack(root: str, path: str, name: str, status: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    progress(status, "running", "Reading archive", 0, 0)
+    let a = open_zip(path)?
+    let names = entry_names(a)
+    if find_name(names, "modrinth.index.json") is .Some(_) { return import_mrpack(root, a, names, name, status)? }
+    if find_name(names, "bloodlauncher.json") is .Some(_) {
+        let meta = entry_json(a, names, "bloodlauncher.json")?
+        let title = if name.is_empty() { jstr(meta, "name") } else { name.clone() }
+        let inst = new_named(root, title, jstr(meta, "mc"), jstr(meta, "loader"), jstr(meta, "loader_version"))?
+        unpack(a, names, "minecraft/", game_dir(root, inst.id), status)?
+        return inst.id.clone()
+    }
+    for n in names {
+        if n == "instance.cfg" || (n.ends_with("/instance.cfg") && n.split("/").len() == 2) {
+            let prefix = n[0..n.len() - 12].clone()
+            return import_prism(root, a, names, prefix, name, status)?
+        }
+    }
+    if find_name(names, "manifest.json") is .Some(_) { return import_curse(root, a, names, name, status)? }
+    fail Oops { msg: "Unknown pack format" }
+}
+
+fn put(mut a: zip.Archive, path: str, data: [u8]) fails { Oops } {
+    try { a.put(path, data, .Deflated)? } catch {
+        _ => fail Oops { msg: "File does not fit into the archive: $path" },
+    }
+}
+
+/// `format`: "zip" (BloodLauncher) oder "mrpack" (Modrinth).
+pub fn export_instance(root: str, id: str, format: str, dest: str, status: str) needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let inst = load_instance(root, id)?
+    let game = game_dir(root, id)
+    let out = zip.Archive.new()
+    let prefix = "minecraft/"
+    if format == "mrpack" {
+        prefix = "overrides/"
+        let deps = "\"minecraft\":${jquote(inst.mc)}"
+        if inst.loader != "vanilla" {
+            let key = match inst.loader {
+                "fabric" => "fabric-loader",
+                "quilt" => "quilt-loader",
+                _ => inst.loader.clone(),
+            }
+            if inst.loader_version.is_empty() { fail Oops { msg: "Launch the instance once so the loader version is known" } }
+            deps.push(",${jquote(key)}:${jquote(inst.loader_version)}")
+        }
+        let index = "{\"formatVersion\":1,\"game\":\"minecraft\",\"versionId\":\"1.0.0\",\"name\":${jquote(inst.name)},\"files\":[],\"dependencies\":{$deps}}"
+        let bytes = std.bytes.of_str(index)
+        put(mut out, "modrinth.index.json", bytes.view_of())?
+    } else {
+        let bytes = std.bytes.of_str(std.json.encode(inst))
+        put(mut out, "bloodlauncher.json", bytes.view_of())?
+    }
+    let files = walk_files(game)
+    for i in 0..files.len() {
+        let rel = files[i].clone()
+        if rel.starts_with("logs/") || rel.starts_with("crash-reports/") { continue }
+        if i % 25 == 0 { progress(status, "running", "Packing", i, files.len()) }
+        let data = read_bytes("$game/$rel")?
+        put(mut out, "$prefix$rel", data.view_of())?
+    }
+    write_bytes(dest, out.to_bytes())?
+}

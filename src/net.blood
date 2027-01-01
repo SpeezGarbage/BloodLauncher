@@ -1,0 +1,139 @@
+namespace bloodlauncher
+
+// HTTPS läuft über das in Windows eingebaute curl.exe (TLS vom Betriebssystem).
+
+/// Fortschritt eines Hintergrundjobs; die Oberfläche liest diese Datei.
+@derive(std.Json)
+pub struct Job {
+    pub state: str = "running"
+    pub text: str = ""
+    pub done: u64 = 0
+    pub total: u64 = 0
+    pub pid: u64 = 0
+}
+
+pub fn progress(status: str, state: str, text: str, done: u64, total: u64) needs { std.sys.Fs, std.sys.Process } {
+    if status.is_empty() { return }
+    let job = Job { state: state.clone(), text: text.clone(), done, total, pid: std.sys.Process.pid().to_u64() }
+    try { write_file(status, std.json.encode(job))? } catch { Oops { .. } => {} }
+}
+
+pub struct Fetch {
+    pub url: str
+    pub path: str
+    pub sha1: str = ""
+    pub size: u64 = 0
+}
+
+fn agent() -> str { "BloodLauncher/$VERSION" }
+
+pub fn download(url: str, path: str) needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    make_dirs(parent_of(path))?
+    let part = "$path.part"
+    let out = run_program("curl.exe", ["--fail", "--silent", "--show-error", "--location", "--retry", "3", "--user-agent", agent(), "--output", part.clone(), url.clone()])?
+    if !exit_ok(out.status) {
+        remove_file(part)
+        fail Oops { msg: "Download failed: $url ${out.stderr.trim()}" }
+    }
+    remove_file(path)
+    rename(part, path)?
+}
+
+/// Lädt frische Metadaten, fällt ohne Netz auf die zuletzt gespeicherte Datei zurück.
+pub fn fetch_meta(url: str, path: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    try { download(url, path)? } catch {
+        Oops { msg } => {
+            if !exists(path) { fail Oops { msg: msg.clone() } }
+        }
+    }
+    parse_json(read_text(path)?)?
+}
+
+fn curl_quote(s: str) -> str {
+    let e = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$e\""
+}
+
+fn sha1_hex(path: str) -> str needs { std.sys.Fs } fails { Oops } {
+    let data = read_bytes(path)?
+    let digest = std.crypto.sha1(data.view_of())
+    let bytes: Vec<u8> = []
+    for i in 0..20u64 { bytes.push(digest[i]) }
+    std.enc.hex_str(bytes.view_of())
+}
+
+fn present(f: Fetch) -> bool needs { std.sys.Fs } {
+    if !exists(f.path) { return false }
+    if f.size == 0 { return true }
+    file_size(f.path) == f.size
+}
+
+/// Lädt alles Fehlende parallel und prüft die SHA-1-Summen.
+pub fn fetch_all(root: str, items: Vec<Fetch>, label: str, status: str) needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let missing: Vec<u64> = []
+    for i in 0..items.len() {
+        if !present(items[i]) {
+            if items[i].url.is_empty() { fail Oops { msg: "File is missing and has no download address: ${items[i].path}" } }
+            missing.push(i)
+        }
+    }
+    let total = missing.len()
+    if total == 0 { return }
+    let done: u64 = 0
+    while done < total {
+        progress(status, "running", label, done, total)
+        let stop = std.num.min(done + 80, total)
+        let cfg = ""
+        for k in done..stop {
+            let ix = missing[k]
+            cfg.push("url = ${curl_quote(items[ix].url)}\n")
+            cfg.push("output = ${curl_quote(items[ix].path)}\n")
+        }
+        let list = "$root/tmp/download-${std.sys.Process.pid()}.txt"
+        write_file(list, cfg)?
+        let out = run_program("curl.exe", ["--parallel", "--parallel-max", "16", "--fail", "--silent", "--show-error", "--location", "--retry", "3", "--create-dirs", "--user-agent", agent(), "--config", list.clone()])?
+        remove_file(list)
+        if !exit_ok(out.status) {
+            for k in done..stop { remove_file(items[missing[k]].path) }
+            fail Oops { msg: "Download failed: ${out.stderr.trim()}" }
+        }
+        for k in done..stop {
+            let ix = missing[k]
+            if !items[ix].sha1.is_empty() {
+                if sha1_hex(items[ix].path)? != items[ix].sha1 {
+                    remove_file(items[ix].path)
+                    fail Oops { msg: "Checksum mismatch: ${items[ix].path}" }
+                }
+            }
+        }
+        done = stop
+    }
+    progress(status, "running", label, total, total)
+}
+
+pub struct Reply {
+    pub code: u64
+    pub body: str
+}
+
+/// POST/GET mit Kopfzeilen. Alles geht über eine Konfigurationsdatei, damit Tokens
+/// nie in der Prozessliste auftauchen.
+pub fn request(root: str, url: str, headers: Vec<str>, body: str) -> Reply needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let cfg = "url = ${curl_quote(url)}\n"
+    for h in headers { cfg.push("header = ${curl_quote(h)}\n") }
+    if !body.is_empty() { cfg.push("data = ${curl_quote(body)}\n") }
+    let pid = std.sys.Process.pid()
+    let list = "$root/tmp/request-$pid.txt"
+    let sink = "$root/tmp/reply-$pid.txt"
+    write_file(list, cfg)?
+    let out = run_program("curl.exe", ["--silent", "--show-error", "--location", "--user-agent", agent(), "--output", sink.clone(), "--write-out", "%{http_code}", "--config", list.clone()])?
+    remove_file(list)
+    if !exit_ok(out.status) { fail Oops { msg: "No connection: ${out.stderr.trim()}" } }
+    let text = if exists(sink) { read_text(sink)? } else { "" }
+    remove_file(sink)
+    let code = try { std.num.parse_u64(out.stdout.trim())? } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+    Reply { code, body: move text }
+}

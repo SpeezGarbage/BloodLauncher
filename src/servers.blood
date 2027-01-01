@@ -1,0 +1,181 @@
+namespace bloodlauncher
+
+// Minecrafts servers.dat (unkomprimiertes NBT). Bekannte Felder werden gelesen,
+// vorhandene Einträge bleiben beim Schreiben Byte für Byte erhalten.
+
+pub struct Server {
+    pub name: str
+    pub ip: str
+    /// Rohdaten des Compound-Inhalts samt abschließendem TAG_End
+    pub raw: Vec<u8>
+}
+
+struct Cursor {
+    data: Vec<u8>
+    at: u64 = 0
+}
+
+fn take(mut c: Cursor, n: u64) -> u64 fails { Oops } {
+    if c.at + n > c.data.len() { fail Oops { msg: "servers.dat is damaged" } }
+    let start = c.at
+    c.at += n
+    start
+}
+
+fn number(mut c: Cursor, n: u64) -> u64 fails { Oops } {
+    let start = take(mut c, n)?
+    let v: u64 = 0
+    for i in 0..n { v = v * 256 + c.data[start + i].to_u64() }
+    v
+}
+
+fn text(mut c: Cursor) -> str fails { Oops } {
+    let len = number(mut c, 2)?
+    let start = take(mut c, len)?
+    let bytes: Vec<u8> = []
+    for i in 0..len { bytes.push(c.data[start + i]) }
+    try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => "?" }
+}
+
+fn skip(mut c: Cursor, tag: u64, depth: u64) fails { Oops } {
+    if depth > 32 { fail Oops { msg: "servers.dat is nested too deeply" } }
+    match tag {
+        1 => { let _ = take(mut c, 1)? }
+        2 => { let _ = take(mut c, 2)? }
+        3 => { let _ = take(mut c, 4)? }
+        4 => { let _ = take(mut c, 8)? }
+        5 => { let _ = take(mut c, 4)? }
+        6 => { let _ = take(mut c, 8)? }
+        7 => {
+            let n = number(mut c, 4)?
+            let _ = take(mut c, n)?
+        }
+        8 => { let _ = text(mut c)? }
+        9 => {
+            let item = number(mut c, 1)?
+            let n = number(mut c, 4)?
+            for _ in 0..n { skip(mut c, item, depth + 1)? }
+        }
+        10 => {
+            loop {
+                let t = number(mut c, 1)?
+                if t == 0 { break }
+                let _ = text(mut c)?
+                skip(mut c, t, depth + 1)?
+            }
+        }
+        11 => {
+            let n = number(mut c, 4)?
+            let _ = take(mut c, n * 4)?
+        }
+        12 => {
+            let n = number(mut c, 4)?
+            let _ = take(mut c, n * 8)?
+        }
+        _ => fail Oops { msg: "servers.dat: unknown tag type" },
+    }
+}
+
+pub fn read_servers(path: str) -> Vec<Server> needs { std.sys.Fs } fails { Oops } {
+    let out: Vec<Server> = []
+    if !exists(path) { return out }
+    let c = Cursor { data: read_bytes(path)? }
+    if number(mut c, 1)? != 10 { fail Oops { msg: "servers.dat has an unknown format" } }
+    let _ = text(mut c)?
+    loop {
+        let t = number(mut c, 1)?
+        if t == 0 { break }
+        let key = text(mut c)?
+        if key == "servers" && t == 9 {
+            let item = number(mut c, 1)?
+            let n = number(mut c, 4)?
+            if n > 0 && item != 10 { fail Oops { msg: "servers.dat has an unknown format" } }
+            for _ in 0..n {
+                let start = c.at
+                let name = ""
+                let ip = ""
+                loop {
+                    let tt = number(mut c, 1)?
+                    if tt == 0 { break }
+                    let field = text(mut c)?
+                    if tt == 8 && field == "name" {
+                        name = text(mut c)?
+                    } else if tt == 8 && field == "ip" {
+                        ip = text(mut c)?
+                    } else {
+                        skip(mut c, tt, 0)?
+                    }
+                }
+                let raw: Vec<u8> = []
+                for i in start..c.at { raw.push(c.data[i]) }
+                out.push(Server { name: move name, ip: move ip, raw: move raw })
+            }
+        } else {
+            skip(mut c, t, 0)?
+        }
+    }
+    out
+}
+
+fn put_number(mut out: Vec<u8>, value: u64, n: u64) {
+    let i = n
+    while i > 0 {
+        i -= 1
+        let v = value
+        for _ in 0..i { v = v / 256 }
+        out.push((v % 256).to_u8())
+    }
+}
+
+fn put_text(mut out: Vec<u8>, s: str) {
+    put_number(mut out, s.len(), 2)
+    for i in 0..s.len() { out.push(s.byte(i)) }
+}
+
+fn fresh_raw(name: str, ip: str) -> Vec<u8> {
+    let raw: Vec<u8> = []
+    raw.push(8u8)
+    put_text(mut raw, "name")
+    put_text(mut raw, name)
+    raw.push(8u8)
+    put_text(mut raw, "ip")
+    put_text(mut raw, ip)
+    raw.push(0u8)
+    raw
+}
+
+fn write_servers(path: str, list: Vec<Server>) needs { std.sys.Fs } fails { Oops } {
+    let out: Vec<u8> = []
+    out.push(10u8)
+    put_text(mut out, "")
+    out.push(9u8)
+    put_text(mut out, "servers")
+    out.push(10u8)
+    put_number(mut out, list.len(), 4)
+    for s in list {
+        for b in s.raw { out.push(b) }
+    }
+    out.push(0u8)
+    write_bytes(path, move out)?
+}
+
+pub fn add_server(path: str, name: str, ip: str) needs { std.sys.Fs } fails { Oops } {
+    if ip.trim().is_empty() { fail Oops { msg: "Please enter a server address" } }
+    let list = read_servers(path)?
+    let title = if name.trim().is_empty() { ip.clone() } else { name.clone() }
+    list.push(Server { name: title.clone(), ip: ip.trim().clone(), raw: fresh_raw(title, ip.trim()) })
+    write_servers(path, list)?
+}
+
+pub fn remove_server(path: str, index: u64) needs { std.sys.Fs } fails { Oops } {
+    let list = read_servers(path)?
+    let kept: Vec<Server> = []
+    for i in 0..list.len() {
+        if i != index {
+            let raw: Vec<u8> = []
+            for b in list[i].raw { raw.push(b) }
+            kept.push(Server { name: list[i].name.clone(), ip: list[i].ip.clone(), raw: move raw })
+        }
+    }
+    write_servers(path, kept)?
+}

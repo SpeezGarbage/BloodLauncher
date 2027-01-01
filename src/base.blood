@@ -1,0 +1,247 @@
+namespace bloodlauncher
+
+/// Der eine Fehlertyp des Launchers: immer mit lesbarer Meldung.
+@derive(std.Show)
+pub struct Oops { pub msg: str }
+
+pub const VERSION: str = "0.1.0"
+
+// ---------------------------------------------------------------- Dateien
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+pub fn parent_of(path: str) -> str {
+    std.path.parent(path) ?? "."
+}
+
+pub fn make_dirs(path: str) needs { std.sys.Fs } fails { Oops } {
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        std.sys.IoError { .. } => fail Oops { msg: "Cannot create folder: $path" },
+    }
+}
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { Oops } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail Oops { msg: "Cannot read file: $path" },
+        std.Malformed { .. } => fail Oops { msg: "Not valid text: $path" },
+    }
+}
+
+pub fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Oops } {
+    try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail Oops { msg: "Cannot read file: $path" },
+    }
+}
+
+pub fn write_bytes(path: str, move data: Vec<u8>) needs { std.sys.Fs } fails { Oops } {
+    make_dirs(parent_of(path))?
+    try { std.sys.Fs.write(path, data)? } catch {
+        std.sys.IoError { .. } => fail Oops { msg: "Cannot write file: $path" },
+    }
+}
+
+pub fn write_file(path: str, text: str) needs { std.sys.Fs } fails { Oops } {
+    write_bytes(path, std.bytes.of_str(text))?
+}
+
+pub fn remove_file(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn remove_dir(path: str) needs { std.sys.Fs } fails { Oops } {
+    try { std.sys.Fs.remove_tree(path)? } catch {
+        std.sys.IoError { .. } => fail Oops { msg: "Cannot delete folder (is the game still running?): $path" },
+    }
+}
+
+pub fn rename(from: str, to: str) needs { std.sys.Fs } fails { Oops } {
+    try { std.sys.Fs.rename(from, to)? } catch {
+        std.sys.IoError { .. } => fail Oops { msg: "Rename failed: $from" },
+    }
+}
+
+pub fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+}
+
+/// Namen im Ordner, sortiert. `dirs` wählt Ordner statt Dateien.
+pub fn list_names(dir: str, dirs: bool) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+    for e in entries {
+        let is_dir = e.kind is .Dir
+        if is_dir == dirs { out.push(e.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// Alle Dateien unterhalb von `root`, als Pfade relativ zu `root`.
+pub fn walk_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let todo: Vec<str> = [""]
+    while !todo.is_empty() {
+        let rel = todo.pop() ?? ""
+        let dir = if rel.is_empty() { root.clone() } else { "$root/$rel" }
+        for name in list_names(dir, true) {
+            todo.push(if rel.is_empty() { name.clone() } else { "$rel/$name" })
+        }
+        for name in list_names(dir, false) {
+            out.push(if rel.is_empty() { name.clone() } else { "$rel/$name" })
+        }
+    }
+    out
+}
+
+pub fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { Oops } {
+    make_dirs(to)?
+    for rel in walk_files(from) {
+        let data = read_bytes("$from/$rel")?
+        write_bytes("$to/$rel", move data)?
+    }
+}
+
+/// Verhindert, dass Pfade aus fremden Archiven oder Listen aus dem Zielordner ausbrechen.
+pub fn safe_rel(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains(":") { return false }
+    for part in path.split("/") {
+        if part == ".." { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------- Text
+
+pub fn has_suffix_ci(name: str, suffix: str) -> bool {
+    std.text.ascii_lower_str(name).ends_with(suffix)
+}
+
+pub fn digits2(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+pub fn fmt_duration(seconds: u64) -> str {
+    let h = seconds / 3600
+    let m = (seconds % 3600) / 60
+    if h > 0 { "${h}h ${m}min" } else { "${m}min" }
+}
+
+pub fn now_seconds() -> u64 needs { std.sys.Clock } {
+    (std.time.wall_ns() / 1000000000i64).to_u64()
+}
+
+/// Jetzt als "01.01.2027 04:04" in Ortszeit (UTC, falls Windows die Zone nicht liefert).
+pub fn now_stamp() -> str needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: std.time.wall_ns() }
+    let when = try { std.time.local(t)? } catch {
+        std.sys.IoError { .. } => std.time.utc(t),
+    }
+    std.time.format_civil(when, "%d.%m.%Y %H:%M")
+}
+
+/// Macht aus einem Anzeigenamen einen Ordnernamen.
+pub fn slug(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8 || b == 46u8
+        out.push_byte(if ok { b } else { 95u8 })
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => "instanz" }
+    if s.is_empty() || s.starts_with(".") { "instanz$s" } else { s }
+}
+
+pub fn url_encode(text: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let plain = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8 || b == 46u8
+        if plain {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex.byte((b / 16u8).to_u64()))
+            out.push_byte(hex.byte((b % 16u8).to_u64()))
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+// ---------------------------------------------------------------- JSON
+
+pub fn parse_json(text: str) -> std.json.Value fails { Oops } {
+    try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail Oops { msg: "Invalid JSON data" },
+    }
+}
+
+pub fn jstr(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+pub fn jnum(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+}
+
+pub fn jbool(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false }
+}
+
+/// Text als JSON-String samt Anführungszeichen.
+pub fn jquote(text: str) -> str {
+    std.json.Value.encode(std.json.Value.Str { value: text.clone() })
+}
+
+// ---------------------------------------------------------------- Prozesse
+
+pub fn exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code(c) => c == 0u8,
+        _ => false,
+    }
+}
+
+pub fn run_program(program: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Oops } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail Oops { msg: "Cannot start program: $program" },
+    }
+}
+
+/// Startet ein Programm und lässt es unabhängig weiterlaufen.
+pub fn start_detached(program: str, args: Vec<str>, log: str) -> u64 needs { std.sys.Process } fails { Oops } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out: std.sys.Stream = if log.is_empty() { .Null } else { .File { path: log.clone() } }
+    let err: std.sys.Stream = if log.is_empty() { .Null } else { .MergeStdout }
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: move out, stderr: move err, own_group: true, reset_sigpipe: false, detached: false }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+        std.sys.IoError { .. } => fail Oops { msg: "Cannot start program: $program" },
+    }
+    let pid = child.pid().to_u64()
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            child.abort()
+        }
+    }
+    pid
+}
+
+pub fn open_in_explorer(path: str) needs { std.sys.Process, std.sys.Fs } {
+    try {
+        make_dirs(path)?
+        let _ = start_detached("explorer.exe", [path.replace("/", "\\")], "")?
+    } catch { Oops { .. } => {} }
+}
+
+pub fn open_url(url: str) needs { std.sys.Process } {
+    try {
+        let _ = start_detached("rundll32.exe", ["url.dll,FileProtocolHandler", url.clone()], "")?
+    } catch { Oops { .. } => {} }
+}

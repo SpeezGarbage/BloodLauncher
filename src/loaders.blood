@@ -1,0 +1,122 @@
+namespace bloodlauncher
+
+// Mod-Loader: Fabric und Quilt liefern fertige Profile, Forge und NeoForge bringen einen Installer mit.
+
+/// Verfügbare Loader-Versionen zu einer Minecraft-Version, neueste zuerst.
+pub fn loader_versions(root: str, loader: str, mc: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let out: Vec<str> = []
+    if loader == "fabric" || loader == "quilt" {
+        let base = if loader == "fabric" { "https://meta.fabricmc.net/v2/versions/loader" } else { "https://meta.quiltmc.org/v3/versions/loader" }
+        let v = fetch_meta("$base/${url_encode(mc)}", "$root/meta/$loader-${slug(mc)}.json")?
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(e) {
+                if e.get_view("loader") is .Some(l) { out.push(jstr(l, "version")) }
+            }
+        }
+        // Quilt listet Betas vor den stabilen Versionen
+        if loader == "quilt" {
+            let stable: Vec<str> = []
+            let beta: Vec<str> = []
+            for x in out {
+                if x.contains("-") { beta.push(x.clone()) } else { stable.push(x.clone()) }
+            }
+            for x in beta { stable.push(x.clone()) }
+            return stable
+        }
+    } else if loader == "neoforge" {
+        let v = fetch_meta("https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge", "$root/meta/neoforge.json")?
+        let prefix = neoforge_prefix(mc)
+        if v.get_view("versions") is .Some(list) {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(e) {
+                    let name = e.as_str() ?? ""
+                    if name.starts_with(prefix) { out.push(move name) }
+                }
+            }
+        }
+        out = reversed(out)
+    } else if loader == "forge" {
+        let v = fetch_meta("https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json", "$root/meta/forge.json")?
+        if v.get_view("promos") is .Some(promos) {
+            let rec = jstr(promos, "$mc-recommended")
+            let latest = jstr(promos, "$mc-latest")
+            if !rec.is_empty() { out.push(rec.clone()) }
+            if !latest.is_empty() && latest != rec { out.push(move latest) }
+        }
+    }
+    out
+}
+
+fn reversed(v: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = v.len()
+    while i > 0 {
+        i -= 1
+        out.push(v[i].clone())
+    }
+    out
+}
+
+/// "1.21.1" -> "21.1.", "26.1" -> "26.1.0."
+pub fn neoforge_prefix(mc: str) -> str {
+    let p = mc.split(".")
+    if p.len() >= 2 && p[0] == "1" {
+        let patch = if p.len() > 2 { p[2].clone() } else { "0" }
+        return "${p[1]}.$patch."
+    }
+    if p.len() == 2 { "$mc.0." } else { "$mc." }
+}
+
+pub fn profile_id(loader: str, mc: str, lv: str) -> str {
+    match loader {
+        "fabric" => "fabric-loader-$lv-$mc",
+        "quilt" => "quilt-loader-$lv-$mc",
+        "neoforge" => "neoforge-$lv",
+        "forge" => "$mc-forge-$lv",
+        _ => mc.clone(),
+    }
+}
+
+/// Sorgt dafür, dass das Profil der Instanz installiert ist, und liefert seine Versions-ID.
+pub fn ensure_profile(root: str, mut inst: Instance, status: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    if inst.loader == "vanilla" { return inst.mc.clone() }
+    if inst.loader_version.is_empty() {
+        progress(status, "running", "Looking for a ${inst.loader} version", 0, 0)
+        let all = loader_versions(root, inst.loader, inst.mc)?
+        if all.is_empty() { fail Oops { msg: "No ${inst.loader} for Minecraft ${inst.mc}" } }
+        inst.loader_version = all[0].clone()
+        save_instance(root, inst)?
+    }
+    let lv = inst.loader_version.clone()
+    let id = profile_id(inst.loader, inst.mc, lv)
+    let path = "$root/versions/$id/$id.json"
+    if exists(path) { return id }
+
+    if inst.loader == "fabric" || inst.loader == "quilt" {
+        let base = if inst.loader == "fabric" { "https://meta.fabricmc.net/v2/versions/loader" } else { "https://meta.quiltmc.org/v3/versions/loader" }
+        progress(status, "running", "Downloading ${inst.loader} profile", 0, 0)
+        download("$base/${url_encode(inst.mc)}/${url_encode(lv)}/profile/json", path)?
+        return id
+    }
+
+    let full = "${inst.mc}-$lv"
+    let url = if inst.loader == "neoforge" {
+        "https://maven.neoforged.net/releases/net/neoforged/neoforge/$lv/neoforge-$lv-installer.jar"
+    } else {
+        "https://maven.minecraftforge.net/net/minecraftforge/forge/$full/forge-$full-installer.jar"
+    }
+    let jar = "$root/installers/$id.jar"
+    progress(status, "running", "Downloading ${inst.loader} installer", 0, 0)
+    if !exists(jar) { download(url, jar)? }
+    let base = resolve_version(root, inst.mc)?
+    let javaw = ensure_java(root, base.java_component, status)?
+    let java = javaw.replace("javaw.exe", "java.exe")
+    if !exists("$root/launcher_profiles.json") { write_file("$root/launcher_profiles.json", "{\"profiles\":{}}")? }
+    progress(status, "running", "Installing ${inst.loader} $lv (this takes a while)", 0, 0)
+    let out = run_program(java, ["-jar", jar.clone(), "--installClient", root.clone()])?
+    if !exit_ok(out.status) || !exists(path) {
+        write_file("$root/logs/installer-$id.log", "${out.stdout}\n${out.stderr}")?
+        fail Oops { msg: "${inst.loader} installer failed (Forge needs 1.13+), see logs/installer-$id.log" }
+    }
+    id
+}

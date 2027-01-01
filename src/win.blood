@@ -1,0 +1,285 @@
+namespace bloodlauncher
+
+// Alles, was direkt mit Windows spricht: Fenster, Nachrichten, Zeichnen, Dateidialoge.
+// Es werden keine Rückruf-Funktionen gebraucht: das Fenster nutzt DefWindowProcW,
+// Eingaben liest die eigene Schleife aus der Nachrichtenschlange.
+
+@repr(C)
+pub struct WinMsg {
+    pub hwnd: u64 = 0u64
+    pub message: u32 = 0u32
+    pub wparam: u64 = 0u64
+    pub lparam: u64 = 0u64
+    pub time: u32 = 0u32
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub extra: u32 = 0u32
+}
+
+@repr(C)
+pub struct WinRect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+@repr(C)
+pub struct WinSize {
+    pub cx: i32 = 0i32
+    pub cy: i32 = 0i32
+}
+
+/// TRACKMOUSEEVENT: meldet, wenn die Maus das Fenster verlässt.
+@repr(C)
+pub struct MouseTrack {
+    pub size: u32 = 24u32
+    pub flags: u32 = 2u32
+    pub hwnd: u64 = 0u64
+    pub hover: u32 = 0u32
+}
+
+@repr(C)
+pub struct BitmapHeader {
+    pub size: u32 = 40u32
+    pub width: i32 = 0i32
+    pub height: i32 = 0i32
+    pub planes: u16 = 1u16
+    pub bits: u16 = 32u16
+    pub compression: u32 = 0u32
+    pub image: u32 = 0u32
+    pub xppm: i32 = 0i32
+    pub yppm: i32 = 0i32
+    pub used: u32 = 0u32
+    pub important: u32 = 0u32
+}
+
+/// OPENFILENAMEW; Zeiger stehen als Zahl darin.
+@repr(C)
+pub struct OpenName {
+    pub size: u32 = 152u32
+    pub owner: u64 = 0u64
+    pub instance: u64 = 0u64
+    pub filter: u64 = 0u64
+    pub custom_filter: u64 = 0u64
+    pub max_custom: u32 = 0u32
+    pub filter_index: u32 = 1u32
+    pub file: u64 = 0u64
+    pub max_file: u32 = 0u32
+    pub file_title: u64 = 0u64
+    pub max_file_title: u32 = 0u32
+    pub initial_dir: u64 = 0u64
+    pub title: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub file_offset: u16 = 0u16
+    pub extension_offset: u16 = 0u16
+    pub default_extension: u64 = 0u64
+    pub data: u64 = 0u64
+    pub hook: u64 = 0u64
+    pub template_name: u64 = 0u64
+    pub reserved: u64 = 0u64
+    pub reserved2: u32 = 0u32
+    pub flags_ex: u32 = 0u32
+}
+
+pub extern service Win {
+    fn GetModuleHandleW(@ptr name: Option<[u16]>) -> u64 = "GetModuleHandleW"
+    fn GetProcAddress(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    fn CreateWindowExW(ex: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, inst: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn SetWindowLongPtrW(hwnd: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW"
+    fn ShowWindow(hwnd: u64, command: i32) -> i32 = "ShowWindow"
+    fn GetMessageW(mut msg: WinMsg, hwnd: u64, min: u32, max: u32) -> i32 = "GetMessageW"
+    fn TranslateMessage(mut msg: WinMsg) -> i32 = "TranslateMessage"
+    fn DispatchMessageW(mut msg: WinMsg) -> u64 = "DispatchMessageW"
+    fn SendMessageW(hwnd: u64, message: u32, wparam: u64, lparam: u64) -> u64 = "SendMessageW"
+    fn IsWindow(hwnd: u64) -> i32 = "IsWindow"
+    fn DestroyWindow(hwnd: u64) -> i32 = "DestroyWindow"
+    fn SetTimer(hwnd: u64, id: u64, ms: u32, callback: u64) -> u64 = "SetTimer"
+    fn GetClientRect(hwnd: u64, mut rect: WinRect) -> i32 = "GetClientRect"
+    fn GetSystemMetrics(index: i32) -> i32 = "GetSystemMetrics"
+    fn SetProcessDPIAware() -> i32 = "SetProcessDPIAware"
+    fn LoadIconW(instance: u64, name: u64) -> u64 = "LoadIconW"
+    fn GetDC(hwnd: u64) -> u64 = "GetDC"
+    fn ReleaseDC(hwnd: u64, dc: u64) -> i32 = "ReleaseDC"
+    fn ValidateRect(hwnd: u64, rect: u64) -> i32 = "ValidateRect"
+    fn DwmSetWindowAttribute(hwnd: u64, attribute: u32, mut value: i32, size: u32) -> i32 = "DwmSetWindowAttribute"
+    fn OpenClipboard(hwnd: u64) -> i32 = "OpenClipboard"
+    fn GetClipboardData(format: u32) -> u64 = "GetClipboardData"
+    fn CloseClipboard() -> i32 = "CloseClipboard"
+    fn GlobalAlloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc"
+    fn GlobalFree(memory: u64) -> u64 = "GlobalFree"
+    fn GlobalLock(memory: u64) -> u64 = "GlobalLock"
+    fn GlobalUnlock(memory: u64) -> i32 = "GlobalUnlock"
+    fn lstrcpyW(dest: u64, @ptr source: [u16]) -> u64 = "lstrcpyW"
+    fn lstrcpynW(@ptr mut dest: [u16], source: u64, count: i32) -> u64 = "lstrcpynW"
+    fn GetOpenFileNameW(mut name: OpenName) -> i32 = "GetOpenFileNameW"
+    fn GetSaveFileNameW(mut name: OpenName) -> i32 = "GetSaveFileNameW"
+    fn SetForegroundWindow(hwnd: u64) -> i32 = "SetForegroundWindow"
+    fn GetWindowRect(hwnd: u64, mut rect: WinRect) -> i32 = "GetWindowRect"
+    fn AdjustWindowRectEx(mut rect: WinRect, style: u32, menu: i32, ex: u32) -> i32 = "AdjustWindowRectEx"
+    fn TrackMouseEvent(mut track: MouseTrack) -> i32 = "TrackMouseEvent"
+    fn EmptyClipboard() -> i32 = "EmptyClipboard"
+    fn SetClipboardData(format: u32, memory: u64) -> u64 = "SetClipboardData"
+    fn GetDeviceCaps(dc: u64, index: i32) -> i32 = "GetDeviceCaps"
+    fn CreateCompatibleDC(dc: u64) -> u64 = "CreateCompatibleDC"
+    fn CreateCompatibleBitmap(dc: u64, w: i32, h: i32) -> u64 = "CreateCompatibleBitmap"
+    fn SelectObject(dc: u64, object: u64) -> u64 = "SelectObject"
+    fn DeleteObject(object: u64) -> i32 = "DeleteObject"
+    fn DeleteDC(dc: u64) -> i32 = "DeleteDC"
+    fn BitBlt(dc: u64, x: i32, y: i32, w: i32, h: i32, source: u64, sx: i32, sy: i32, rop: u32) -> i32 = "BitBlt"
+    fn PatBlt(dc: u64, x: i32, y: i32, w: i32, h: i32, rop: u32) -> i32 = "PatBlt"
+    fn GetStockObject(index: i32) -> u64 = "GetStockObject"
+    fn SetDCBrushColor(dc: u64, color: u32) -> u32 = "SetDCBrushColor"
+    fn SetDCPenColor(dc: u64, color: u32) -> u32 = "SetDCPenColor"
+    fn RoundRect(dc: u64, left: i32, top: i32, right: i32, bottom: i32, ew: i32, eh: i32) -> i32 = "RoundRect"
+    fn CreateFontW(height: i32, width: i32, escapement: i32, orientation: i32, weight: i32, italic: u32, underline: u32, strike: u32, charset: u32, out: u32, clip: u32, quality: u32, pitch: u32, @ptr face: [u16]) -> u64 = "CreateFontW"
+    fn TextOutW(dc: u64, x: i32, y: i32, @ptr text: [u16], count: i32) -> i32 = "TextOutW"
+    fn GetTextExtentPoint32W(dc: u64, @ptr text: [u16], count: i32, mut size: WinSize) -> i32 = "GetTextExtentPoint32W"
+    fn SetTextColor(dc: u64, color: u32) -> u32 = "SetTextColor"
+    fn SetBkMode(dc: u64, mode: i32) -> i32 = "SetBkMode"
+    fn SetDIBits(dc: u64, bitmap: u64, start: u32, lines: u32, @ptr bits: [u32], mut header: BitmapHeader, usage: u32) -> i32 = "SetDIBits"
+    fn GdiAlphaBlend(dc: u64, x: i32, y: i32, w: i32, h: i32, source: u64, sx: i32, sy: i32, sw: i32, sh: i32, blend: u32) -> i32 = "GdiAlphaBlend"
+    fn IntersectClipRect(dc: u64, left: i32, top: i32, right: i32, bottom: i32) -> i32 = "IntersectClipRect"
+    fn SelectClipRgn(dc: u64, handle: u64) -> i32 = "SelectClipRgn"
+}
+
+/// Liest das nächste Zeichen aus UTF-8: (Codepunkt, Länge in Bytes).
+pub fn next_char(text: str, at: u64) -> (u32, u64) {
+    let b = text.byte(at).to_u32()
+    if b < 128u32 { return (b, 1u64) }
+    let n: u64 = if b >= 240u32 { 4u64 } else if b >= 224u32 { 3u64 } else { 2u64 }
+    let code: u32 = if n == 4u64 { b & 7u32 } else if n == 3u64 { b & 15u32 } else { b & 31u32 }
+    for k in 1u64..n {
+        if at + k >= text.len() { return (63u32, n) }
+        code = (code << 6u32) | (text.byte(at + k).to_u32() & 63u32)
+    }
+    (code, n)
+}
+
+/// UTF-16 mit abschließender Null, wie Windows es erwartet.
+pub fn wide(text: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let (code, n) = next_char(text, i)
+        i += n
+        if code >= 65536u32 {
+            let c = code - 65536u32
+            out.push((55296u32 + (c >> 10u32)).to_u16())
+            out.push((56320u32 + (c & 1023u32)).to_u16())
+        } else {
+            out.push(code.to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+/// Hängt einen Codepunkt als UTF-8 an.
+pub fn push_code(mut out: std.bytes.Bytes, code: u32) {
+    if code < 128u32 {
+        out.push_byte(code.to_u8())
+    } else if code < 2048u32 {
+        out.push_byte((192u32 | (code >> 6u32)).to_u8())
+        out.push_byte((128u32 | (code & 63u32)).to_u8())
+    } else {
+        out.push_byte((224u32 | (code >> 12u32)).to_u8())
+        out.push_byte((128u32 | ((code >> 6u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | (code & 63u32)).to_u8())
+    }
+}
+
+fn narrow(buffer: Vec<u16>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..buffer.len() {
+        let c = buffer[i].to_u32()
+        if c == 0u32 { break }
+        if c >= 55296u32 && c < 57344u32 { continue }
+        push_code(mut out, c)
+    }
+    out.to_str() catch { _ => "" }
+}
+
+fn zeros(n: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in 0..n { out.push(0u16) }
+    out
+}
+
+/// Text aus der Zwischenablage (erste Zeile, höchstens 500 Zeichen).
+pub fn clipboard_text(hwnd: u64) -> str needs { Win } {
+    if Win.OpenClipboard(hwnd) == 0i32 { return "" }
+    let text = ""
+    let handle = Win.GetClipboardData(13u32)
+    if handle != 0u64 {
+        let pointer = Win.GlobalLock(handle)
+        if pointer != 0u64 {
+            let buffer = zeros(501)
+            let _ = Win.lstrcpynW(mut buffer[0u64..501u64], pointer, 501i32)
+            text = narrow(buffer)
+            let _ = Win.GlobalUnlock(handle)
+        }
+    }
+    let _ = Win.CloseClipboard()
+    text.replace("\r", "").replace("\n", " ")
+}
+
+/// Windows-Dialog "Öffnen" bzw. "Speichern". Leerer Text = abgebrochen.
+/// `filter` ist "Name|*.a;*.b".
+pub fn file_dialog(owner: u64, save: bool, title: str, filter: str, suggestion: str, extension: str) -> str needs { Win } {
+    // GMEM_ZEROINIT; 2048 Zeichen Pfad, 256 Filter, 128 Titel, 16 Endung
+    let memory = Win.GlobalAlloc(0x40u32, 6000u64)
+    if memory == 0u64 { return "" }
+    let path = memory
+    let filter_at = memory + 4096u64
+    let title_at = memory + 5000u64
+    let extension_at = memory + 5600u64
+    let name = wide(suggestion)
+    let _ = Win.lstrcpyW(path, name.view_of())
+    // Der Filter ist eine Liste mit Nullen dazwischen; Teil für Teil hineinschreiben.
+    let at = filter_at
+    for part in filter.split("|") {
+        let w = wide(part)
+        let _ = Win.lstrcpyW(at, w.view_of())
+        at += w.len() * 2u64
+    }
+    let t = wide(title)
+    let _ = Win.lstrcpyW(title_at, t.view_of())
+    let e = wide(extension)
+    let _ = Win.lstrcpyW(extension_at, e.view_of())
+
+    // NOCHANGEDIR | PATHMUSTEXIST, dazu FILEMUSTEXIST bzw. OVERWRITEPROMPT
+    let flags: u32 = if save { 0x80au32 } else { 0x1808u32 }
+    let open = OpenName { owner, filter: filter_at, file: path, max_file: 2048u32, title: title_at, flags, default_extension: extension_at }
+    let ok = if save { Win.GetSaveFileNameW(mut open) } else { Win.GetOpenFileNameW(mut open) }
+    let result = ""
+    if ok != 0i32 {
+        let buffer = zeros(2048)
+        let _ = Win.lstrcpynW(mut buffer[0u64..2048u64], path, 2048i32)
+        result = narrow(buffer).replace("\\", "/")
+    }
+    let _ = Win.GlobalFree(memory)
+    result
+}
+
+/// Text in die Zwischenablage legen.
+pub fn set_clipboard_text(hwnd: u64, text: str) needs { Win } {
+    let w = wide(text)
+    // GMEM_MOVEABLE; Windows übernimmt den Speicher
+    let memory = Win.GlobalAlloc(2u32, w.len() * 2u64)
+    if memory == 0u64 { return }
+    let pointer = Win.GlobalLock(memory)
+    if pointer == 0u64 {
+        let _ = Win.GlobalFree(memory)
+        return
+    }
+    let _ = Win.lstrcpyW(pointer, w.view_of())
+    let _ = Win.GlobalUnlock(memory)
+    if Win.OpenClipboard(hwnd) == 0i32 {
+        let _ = Win.GlobalFree(memory)
+        return
+    }
+    let _ = Win.EmptyClipboard()
+    if Win.SetClipboardData(13u32, memory) == 0u64 { let _ = Win.GlobalFree(memory) }
+    let _ = Win.CloseClipboard()
+}

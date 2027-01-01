@@ -1,0 +1,401 @@
+namespace bloodlauncher
+
+// Hauptfenster nach Prisms launcher/ui/MainWindow.ui und MainWindow.cpp:
+// oben mainToolBar, rechts instanceToolBar, unten newsToolBar und Statusleiste,
+// in der Mitte die InstanceView (Kacheln 100 breit, Symbol 48).
+
+const TOOLBAR: i64 = 37
+const NEWS: i64 = 28
+const STATUS: i64 = 22
+const SIDE: i64 = 136
+const TILE: i64 = 100
+const GAP: i64 = 5
+
+pub fn draw_main(mut v: Screen, s: App) {
+    v.begin(C_WINDOW)
+    let width = v.w - SIDE
+    let height = v.h - TOOLBAR - NEWS - STATUS
+    grid(mut v, s, 0, TOOLBAR, width, height)
+    sidebar(mut v, s, width, TOOLBAR, height)
+    toolbar(mut v, s)
+    news_bar(mut v, s, TOOLBAR + height)
+    status_bar(mut v, s, v.h - STATUS)
+    messages(mut v, s, width - 8, TOOLBAR + height - 4)
+    menus(mut v, s, width)
+}
+
+/// Griff am Anfang einer Werkzeugleiste.
+fn handle(mut v: Screen, x: i64, y: i64, h: i64) {
+    let i: i64 = y + 7
+    while i < y + h - 7 {
+        v.fill(x, i, 2, 2, 0x5a5a5au32)
+        i += 4
+    }
+}
+
+fn separator(mut v: Screen, x: i64) {
+    v.fill(x + 3, 7, 1, TOOLBAR - 14, 0x1f1f1fu32)
+    v.fill(x + 4, 7, 1, TOOLBAR - 14, 0x454545u32)
+}
+
+fn account_name(s: App) -> str {
+    for a in s.accounts.list {
+        if a.name == s.settings.selected_account { return a.name.clone() }
+    }
+    "Accounts"
+}
+
+fn button_width(v: Screen, label: str) -> i64 { v.metrics.width(label, F_TEXT) + 38 }
+
+fn toolbar(mut v: Screen, s: App) {
+    v.fill(0, 0, v.w, TOOLBAR, C_WINDOW)
+    v.fill(0, TOOLBAR - 1, v.w, 1, C_OUTLINE)
+    handle(mut v, 4, 0, TOOLBAR)
+    let x: i64 = 10
+    let w = button_width(v, "Add Instance")
+    v.tool(x, 3, w, 31, "new", 24, "Add Instance", true, Msg.Go(Page.Add))
+    x += w
+    separator(mut v, x)
+    x += 9
+    w = button_width(v, "Folders") + 9
+    v.tool(x, 3, w, 31, "viewfolder", 24, "Folders", true, Msg.Menu("folders"))
+    v.caret(x + w - 10, 17, 0xbbbbbbu32)
+    x += w
+    w = button_width(v, "Settings")
+    v.tool(x, 3, w, 31, "settings", 24, "Settings", true, Msg.Go(Page.Settings))
+    x += w
+    w = button_width(v, "Help") + 9
+    v.tool(x, 3, w, 31, "help", 24, "Help", true, Msg.Menu("help"))
+    v.caret(x + w - 10, 17, 0xbbbbbbu32)
+    x += w
+    w = button_width(v, "Update")
+    v.tool(x, 3, w, 31, "checkupdate", 24, "Update", true, Msg.Update)
+    x += w
+    separator(mut v, x)
+    x += 9
+    // Die Katze hat in Prism keine Beschriftung; eingeschaltet bleibt sie gedrückt.
+    if s.settings.cat { v.bevel(x, 3, 32, 31, false, true) }
+    v.tool(x, 3, 32, 31, "cat", 24, "", true, Msg.ToggleCat)
+
+    let name = account_name(s)
+    let aw = std.num.min(button_width(v, name) + 9, 190)
+    let ax = v.w - aw - 4
+    v.tool(ax, 3, aw, 31, "noaccount", 24, name, true, Msg.Menu("account"))
+    v.caret(ax + aw - 10, 17, 0xbbbbbbu32)
+}
+
+fn groups_of(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in s.instances {
+        if !out.contains(i.group) { out.push(i.group.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// Zeilen des Namens unter einer Kachel.
+fn name_lines(v: Screen, name: str) -> Vec<str> { v.metrics.wrap(name, TILE - 6, F_TEXT, 2) }
+
+fn tile_height(v: Screen, name: str) -> i64 { 58 + name_lines(v, name).len().to_i64() * 16 }
+
+/// Höhe und (bei `draw`) Zeichnen aller Gruppen ab `top`.
+fn groups(mut v: Screen, s: App, x: i64, top: i64, width: i64, draw: bool) -> i64 {
+    let cols = std.num.max((width - GAP) / (TILE + GAP), 1)
+    let names = groups_of(s)
+    let y = top + GAP
+    for g in 0..names.len() {
+        let group = names[g].clone()
+        let folded = s.collapsed.contains(group)
+        if draw {
+            let title = if group.is_empty() { "Ungrouped" } else { group.clone() }
+            let ax = x + 15
+            let cy = y + 14
+            // Pfeil: offen nach unten, eingeklappt nach rechts
+            for k in 0..6 {
+                let d = k.to_i64()
+                if folded {
+                    v.fill(ax - 3 + d, cy - 6 + d, 2, 1, 0xa7a7a7u32)
+                    v.fill(ax - 3 + d, cy + 5 - d, 2, 1, 0xa7a7a7u32)
+                } else {
+                    v.fill(ax - 6 + d, cy - 3 + d, 2, 1, 0xa7a7a7u32)
+                    v.fill(ax + 5 - d, cy - 3 + d, 2, 1, 0xa7a7a7u32)
+                }
+            }
+            v.styled(x + 30, y + 6, title, C_TEXT, F_BOLD)
+            let start = x + 30 + v.metrics.width(title, F_BOLD) + 10
+            v.image(start, cy + 1, std.num.max(x + width - 3 - start, 0), 1, "line")
+            v.click(x, y, width, 24, Msg.Fold(group.clone()))
+        }
+        y += 24
+        if !folded {
+            let col: i64 = 0
+            let row_height: i64 = 0
+            for i in 0..s.instances.len() {
+                if s.instances[i].group != group { continue }
+                let height = tile_height(v, s.instances[i].name)
+                row_height = std.num.max(row_height, height)
+                if draw {
+                    let tx = x + GAP + col * (TILE + GAP)
+                    let on = s.instances[i].id == s.selected
+                    let key = "i_${icon_key(s.instances[i].icon)}@48"
+                    let picture = if on { "$key~" } else { key.clone() }
+                    v.image(tx + 26, y + 2, 48, 48, picture)
+                    v.fill(tx, y + 53, TILE, height - 53, if on { C_HIGHLIGHT } else { 0x2b2b2bu32 })
+                    let lines = name_lines(v, s.instances[i].name)
+                    for l in 0..lines.len() {
+                        v.centered(tx + 3, y + 55 + l.to_i64() * 16, TILE - 6, lines[l], if on { C_HIGHLIGHT_TEXT } else { C_TEXT })
+                    }
+                    v.click(tx, y, TILE, height, Msg.Select(s.instances[i].id.clone()))
+                }
+                col += 1
+                if col == cols {
+                    col = 0
+                    y += row_height + GAP
+                    row_height = 0
+                }
+            }
+            if col != 0 { y += row_height + GAP }
+        }
+        y += GAP
+    }
+    y - top
+}
+
+fn grid(mut v: Screen, s: App, x: i64, y: i64, w: i64, h: i64) {
+    v.fill(x, y, w, h, C_BASE)
+    // Wie Prisms CatPainter mit "fit": nie vergrößern, Seitenverhältnis halten, unten rechts.
+    if s.settings.cat {
+        let cw: i64 = 399
+        let ch: i64 = 512
+        if h < ch || w < cw {
+            if h * 399 / 512 <= w {
+                cw = h * 399 / 512
+                ch = h
+            } else {
+                cw = w
+                ch = w * 512 / 399
+            }
+        }
+        v.image(x + w - cw, y + h - ch, cw, ch, "kitteh")
+    }
+    if s.instances.is_empty() {
+        let first = "Welcome!"
+        let second = "Click \"Add Instance\" to get started."
+        let tw = v.metrics.width(second, F_TITLE)
+        let left = x + (w - tw) / 2
+        let top = y + h / 2 - 40
+        v.ops.push(Op.Round { x: left - 10, y: top - 10, w: tw + 20, h: 92, fill: C_TEXT, edge: C_TEXT })
+        v.styled(x + (w - v.metrics.width(first, F_TITLE)) / 2, top, first, C_BASE, F_TITLE)
+        v.styled(left, top + 36, second, C_BASE, F_TITLE)
+        return
+    }
+    let content = groups(mut v, s, x, 0, w, false)
+    let top = v.list_begin(x, y, w, h, content, s.main_scroll)
+    let width = if v.scroll_max > 0 { w - 12 } else { w }
+    let _ = groups(mut v, s, x, top, width, true)
+    v.list_end()
+}
+
+/// Knopf der Seitenleiste; mit `menu` wird rechts ein Menüknopf abgeteilt.
+fn side_button(mut v: Screen, x: i64, y: i64, w: i64, icon: str, label: str, enabled: bool, move msg: Msg, menu: str) {
+    if menu.is_empty() {
+        v.tool(x, y, w, 24, icon, 16, label, enabled, move msg)
+    } else {
+        v.tool(x, y, w - 17, 24, icon, 16, label, enabled, move msg)
+        v.tool(x + w - 17, y, 17, 24, "", 16, "", enabled, Msg.Menu(menu.clone()))
+        v.fill(x + w - 17, y + 4, 1, 16, 0x484848u32)
+        v.caret(x + w - 12, y + 11, if enabled { C_TEXT } else { C_DISABLED })
+    }
+}
+
+fn side_separator(mut v: Screen, x: i64, y: i64, w: i64) {
+    v.fill(x + 2, y + 3, w - 4, 1, 0x1f1f1fu32)
+    v.fill(x + 2, y + 4, w - 4, 1, 0x454545u32)
+}
+
+/// Oberkante des "Launch"-Knopfs (hängt von der Zeilenzahl des Namens ab).
+fn side_top(v: Screen, s: App) -> i64 {
+    let name = "No Instance Selected"
+    if selected_instance(s) is .Some(n) { name = s.instances[n].name.clone() }
+    TOOLBAR + 101 + v.metrics.wrap(name, SIDE - 11, F_TEXT, 2).len().to_i64() * 16 + 11
+}
+
+fn sidebar(mut v: Screen, s: App, x: i64, y: i64, h: i64) {
+    v.fill(x, y, SIDE, h, C_WINDOW)
+    v.fill(x, y, 1, h, C_OUTLINE)
+    // liegender Griff
+    let i: i64 = x + 12
+    while i < x + SIDE - 12 {
+        v.fill(i, y + 3, 2, 2, 0x5a5a5au32)
+        i += 4
+    }
+    let bx = x + 4
+    let bw = SIDE - 7
+    let some = selected_instance(s) is .Some(_)
+    let name = "No Instance Selected"
+    let icon = "grass"
+    if selected_instance(s) is .Some(n) {
+        name = s.instances[n].name.clone()
+        icon = icon_key(s.instances[n].icon)
+    }
+    // Großes Symbol: öffnet die Symbolauswahl
+    if some && v.over(bx, y + 9, bw, 88) { v.bevel(bx, y + 9, bw, 88, true, false) }
+    v.image(bx + (bw - 80) / 2, y + 13, 80, 80, "i_$icon@80")
+    if some { v.click(bx, y + 9, bw, 88, Msg.ChangeIcon) }
+    let lines = v.metrics.wrap(name, bw - 4, F_TEXT, 2)
+    let cy = y + 101
+    for l in 0..lines.len() {
+        v.centered(bx + 2, cy, bw - 4, lines[l], C_TEXT)
+        cy += 16
+    }
+    side_separator(mut v, bx, cy + 2, bw)
+    cy = side_top(v, s)
+
+    let running = running_for(s, s.selected) is .Some(_)
+    side_button(mut v, bx, cy, bw, "launch", "Launch", some && !running, Msg.Launch, "launch")
+    side_button(mut v, bx, cy + 24, bw, "status-bad", "Kill", running, Msg.Kill, "")
+    side_separator(mut v, bx, cy + 49, bw)
+    cy += 58
+    side_button(mut v, bx, cy, bw, "settings", "Edit", some, Msg.Edit, "")
+    side_button(mut v, bx, cy + 24, bw, "tag", "Change Group", some, Msg.Go(Page.Group), "")
+    side_button(mut v, bx, cy + 48, bw, "viewfolder", "Folder", some, Msg.OpenFolder("idata"), "instance")
+    side_button(mut v, bx, cy + 72, bw, "export", "Export", some, Msg.Menu("export"), "export")
+    side_button(mut v, bx, cy + 96, bw, "copy", "Copy", some, Msg.Go(Page.Copy), "")
+    side_button(mut v, bx, cy + 120, bw, "delete", "Delete", some && !running, Msg.Go(Page.Delete), "")
+    side_button(mut v, bx, cy + 144, bw, "shortcut", "Create Shortcut", some, Msg.Shortcut, "")
+}
+
+fn news_bar(mut v: Screen, s: App, y: i64) {
+    v.fill(0, y, v.w, NEWS, C_WINDOW)
+    v.fill(0, y, v.w, 1, C_OUTLINE)
+    handle(mut v, 4, y, NEWS)
+    let more = v.metrics.width("More News", F_TEXT) + 34
+    let headline = if s.news.title.is_empty() { "Loading news..." } else { s.news.title.clone() }
+    v.tool(10, y + 3, v.w - more - 18, 23, "news", 16, headline, true, Msg.MoreNews)
+    v.tool(v.w - more - 4, y + 3, more, 23, "news", 16, "More News", true, Msg.MoreNews)
+}
+
+/// Wie MinecraftInstance::getStatusbarDescription.
+fn description(s: App) -> str {
+    let .Some(i) = selected_instance(s) else { return "No instance selected" }
+    let text = "Minecraft ${s.instances[i].mc}"
+    if !s.instances[i].last_played.is_empty() {
+        text.push(", last played on ${s.instances[i].last_played} for ${fmt_duration(s.instances[i].last_session)}")
+    }
+    if s.instances[i].playtime > 0 { text.push(", total played for ${fmt_duration(s.instances[i].playtime)}") }
+    text
+}
+
+fn status_bar(mut v: Screen, s: App, y: i64) {
+    v.fill(0, y, v.w, STATUS, C_WINDOW)
+    v.fill(0, y, v.w, 1, C_OUTLINE)
+    let total: u64 = 0
+    for i in s.instances { total += i.playtime }
+    let right = "Total playtime: ${fmt_duration(total)}"
+    let rx = v.w - v.metrics.width(right, F_TEXT) - 8
+    v.label(6, y + 3, rx - 16, description(s), C_TEXT)
+    v.text(rx, y + 3, right, C_TEXT)
+}
+
+pub fn message_rows(s: App) -> i64 {
+    let n: i64 = if s.notice.is_empty() { 0 } else { 1 }
+    for j in s.jobs {
+        if j.kind != "news" && j.kind != "dialog" { n += 1 }
+    }
+    n
+}
+
+/// Laufende Aufgaben und Hinweise, von `bottom` nach oben gestapelt.
+pub fn messages(mut v: Screen, s: App, width: i64, bottom: i64) {
+    let y = bottom - 26
+    if !s.notice.is_empty() {
+        v.fill(4, y, width, 26, if s.notice_bad { 0x5a2323u32 } else { 0x3a3a3au32 })
+        v.frame(4, y, width, 26, if s.notice_bad { C_HIGHLIGHT } else { 0x5a5a5au32 })
+        v.label(12, y + 5, width - 64, s.notice, C_TEXT)
+        v.push(width - 44, y + 1, 44, "OK", true, false, Msg.Dismiss)
+        y -= 29
+    }
+    for i in 0..s.jobs.len() {
+        if s.jobs[i].kind == "news" || s.jobs[i].kind == "dialog" { continue }
+        let j = s.jobs[i].job.clone()
+        v.fill(4, y, width, 26, 0x3a3a3au32)
+        v.frame(4, y, width, 26, 0x5a5a5au32)
+        let amount = if j.total > 1 { " (${j.done}/${j.total})" } else { "" }
+        v.label(12, y + 5, width - 80, "${s.jobs[i].title}: ${j.text}$amount", C_TEXT)
+        if j.total > 1 { v.fill(5, y + 23, (width - 2) * j.done.to_i64() / j.total.to_i64(), 2, C_HIGHLIGHT) }
+        if !(j.state == "playing") { v.push(width - 60, y + 1, 60, "Abort", true, false, Msg.Cancel(i)) }
+        y -= 29
+    }
+}
+
+fn item(icon: str, label: str, move msg: Msg) -> MenuItem {
+    MenuItem { icon: icon.clone(), label: label.clone(), msg: move msg }
+}
+
+fn line() -> MenuItem { MenuItem { label: "-", msg: Msg.Dismiss } }
+
+/// Menüeinträge wie in MainWindow.ui.
+fn menus(mut v: Screen, s: App, side: i64) {
+    if s.menu.is_empty() { return }
+    let y = side_top(v, s)
+    let bx = side + 4
+    let add = 10 + button_width(v, "Add Instance") + 9
+    if s.menu == "folders" {
+        v.menu(add, 34, [
+            item("viewfolder", "Launcher Data", Msg.OpenFolder("root")),
+            item("viewfolder", "Launcher Logs", Msg.OpenFolder("logs")),
+            line(),
+            item("viewfolder", "Instances", Msg.OpenFolder("instances")),
+            item("viewfolder", "Auto Downloaded Java", Msg.OpenFolder("java")),
+        ], "folders")
+    } else if s.menu == "help" {
+        let x = add + button_width(v, "Folders") + 9 + button_width(v, "Settings")
+        v.menu(x, 34, [
+            item("refresh", "Clear Metadata Cache", Msg.ClearMeta),
+            item("log", "View logs", Msg.OpenFolder("logs")),
+            line(),
+            item("news", "More News...", Msg.MoreNews),
+            item("checkupdate", "Update...", Msg.Update),
+            item("help", "Minecraft Wiki", Msg.Url("https://minecraft.wiki")),
+            item("about", "About Blood Launcher", Msg.Go(Page.About)),
+        ], "help")
+    } else if s.menu == "account" {
+        let items: Vec<MenuItem> = []
+        for a in s.accounts.list {
+            items.push(item("noaccount", a.name, Msg.SelectAccount(a.name.clone())))
+        }
+        if s.accounts.list.is_empty() { items.push(item("noaccount", "No accounts added!", Msg.Go(Page.Accounts))) }
+        items.push(line())
+        items.push(item("noaccount", "No Default Account", Msg.SelectAccount("")))
+        items.push(item("accounts", "Manage Accounts...", Msg.Go(Page.Accounts)))
+        v.menu(v.w, 34, move items, "account")
+    } else if s.menu == "launch" {
+        v.menu(bx, y + 24, [item("launch", "Launch", Msg.Launch)], "launch")
+    } else if s.menu == "instance" {
+        v.menu(bx, y + 130, [
+            item("viewfolder", ".minecraft", Msg.OpenFolder("instance")),
+            item("loadermods", "Mods", Msg.OpenFolder("mods")),
+            item("viewfolder", "Mod Configs", Msg.OpenFolder("config")),
+            item("screenshots", "Screenshots", Msg.OpenFolder("screenshots")),
+            item("viewfolder", "Instance Data", Msg.OpenFolder("idata")),
+        ], "instance")
+    } else if s.menu == "export" {
+        v.menu(bx, y + 154, [
+            item("launcher", "Blood Launcher (zip)", Msg.ExportAs("zip")),
+            item("modrinth", "Modrinth (mrpack)", Msg.ExportAs("mrpack")),
+        ], "export")
+    } else if s.menu == "context" {
+        v.menu(v.cx, v.cy, [
+            item("launch", "Launch", Msg.Launch),
+            item("status-bad", "Kill", Msg.Kill),
+            line(),
+            item("settings", "Edit...", Msg.Edit),
+            item("tag", "Change Group...", Msg.Go(Page.Group)),
+            item("viewfolder", "Folder", Msg.OpenFolder("idata")),
+            item("export", "Export...", Msg.ExportAs("zip")),
+            item("copy", "Copy...", Msg.Go(Page.Copy)),
+            item("delete", "Delete", Msg.Go(Page.Delete)),
+            item("shortcut", "Create Shortcut", Msg.Shortcut),
+        ], "context")
+    }
+}
